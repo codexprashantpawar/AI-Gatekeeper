@@ -1,9 +1,25 @@
+"""detect -> clean-up -> (track) -> plate OCR -> temporal fusion.
+
+Image mode : analyse(frame, tracking=False)  - stateless, each plate read once.
+Video mode : analyse(frame, tracking=True)   - ids, one log entry per object,
+             plate text confirmed by voting across frames.
+Call reset() when the source changes (new video / camera).
+
+Dependencies are injectable so the whole flow is unit-testable with stubs."""
+import logging
 import time
 
-from app.config import settings
-from app.detectors.hf_objects import HFObjectDetector
-from app.detectors.plate import PlateDetector
-from app.evidence import save_event
+from app.config import load_profile, settings
+from app.plate_rules import PlateRules
+from app.plate_vote import PlateVoter
+from app.postprocess import _area, nms, suppress
+from app.quality import assess, crop_box
+from app.tiling import detect_tiled
+from app.tracker import IoUTracker
+from app.types import PlateRead
+
+log = logging.getLogger("gate_ai.pipeline")
+_UNSET = object()
 
 
 def _center_inside(inner, outer):
@@ -13,37 +29,223 @@ def _center_inside(inner, outer):
 
 
 class Pipeline:
-    def __init__(self):
-        self.objects = HFObjectDetector(settings.hf_object_model, settings.conf_objects)
-        self.plates = PlateDetector(settings.plate_weights, settings.conf_plate)
-        self._last_event = {}   # kind -> monotonic time (simple cooldown)
+    def __init__(self, objects=None, plates=None, reader=_UNSET, profile=None, cfg=None):
+        self.cfg = cfg or settings
+        self.profile = profile or load_profile(self.cfg.profile_path)
+        self.det_cfg = self.profile["detector"]
+        self.pp = self.profile["plate"]
+        floor = min([self.det_cfg["default_conf"], *self.det_cfg["class_conf"].values()])
 
-    def analyse(self, frame):
-        dets = self.objects.detect(frame)
-        plates = self.plates.detect(frame)
-        vehicles = [i for i, d in enumerate(dets) if d.kind == "vehicle"]
-        for p in plates:
-            # Link plate to a vehicle only if its centre lies inside the vehicle box
-            for vi in vehicles:
-                if _center_inside(p.bbox, dets[vi].bbox):
-                    p.linked_vehicle = vi
-                    break
-            dets.append(p)
+        if objects is None:
+            from app.detectors.hf_objects import HFObjectDetector
+            objects = HFObjectDetector(self.cfg.hf_object_model, floor, fp16=self.cfg.hf_fp16)
+        if plates is None:
+            from app.detectors.plate import PlateDetector
+            plates = PlateDetector(self.cfg.plate_weights, self.cfg.conf_plate)
+        if reader is _UNSET:
+            try:
+                from app.detectors.plate import PlateReader
+                reader = PlateReader(self.cfg.ocr_model)
+            except Exception as e:   # keep boxes working if OCR is missing
+                log.warning("Plate OCR unavailable (%s): plates will be boxed but not read", e)
+                reader = None
+        self.objects, self.plates, self.reader = objects, plates, reader
+
+        self.rules = PlateRules(self.pp["rules"])
+        self.tracker = IoUTracker(**self.profile["tracking"])
+        self.voters = {}
+        self.timings = {}
+        self._frame_no = 0
+        self._last_event = {}
+
+    # ------------------------------------------------------------------
+    def reset(self):
+        self.tracker.reset()
+        self.voters.clear()
+        self._last_event.clear()
+        self._frame_no = 0
+
+    @staticmethod
+    def _ms(t0):
+        return round((time.perf_counter() - t0) * 1000, 1)
+
+    # ------------------------------------------------------------------
+    def analyse(self, frame, tracking=None):
+        tracking = self.cfg.tracking_enabled if tracking is None else bool(tracking)
+        self._frame_no += 1
+        tm = {}
+
+        t = time.perf_counter()
+        objs = self._detect_objects(frame, tracking)
+        tm["objects_ms"] = self._ms(t)
+
+        t = time.perf_counter()
+        dets = objs + self._detect_plates(frame, objs)
+        tm["plate_det_ms"] = self._ms(t)
+
+        t = time.perf_counter()
+        if tracking:
+            dets, dead = self.tracker.update(dets, frame)
+            for tid in dead:
+                self.voters.pop(tid, None)
+        else:
+            for d in dets:
+                d.is_new = True
+        tm["track_ms"] = self._ms(t)
+
+        self._link_plates(dets)
+
+        t = time.perf_counter()
+        self._read_plates(frame, dets, tracking)
+        tm["ocr_ms"] = self._ms(t)
+
+        tm["total_ms"] = round(sum(tm.values()), 1)
+        self.timings = tm
         return dets
 
+    def _detect_objects(self, frame, tracking):
+        tl = self.det_cfg.get("tiling") or {}
+        use_tiles = tl.get("enabled_video" if tracking else "enabled", False)
+        raw = detect_tiled(self.objects.detect, frame, tl) if use_tiles \
+            else self.objects.detect(frame)
+        return suppress(raw, self.det_cfg, frame.shape)
+
+    # ---- plates --------------------------------------------------------
+    @staticmethod
+    def _owner(plate, vehicles):
+        inside = [v for v in vehicles if _center_inside(plate.bbox, v.bbox)]
+        return min(inside, key=lambda v: _area(v.bbox)) if inside else None
+
+    def _plate_ok(self, plate, vehicle):
+        va = _area(vehicle.bbox)
+        return va > 0 and _area(plate.bbox) / va <= self.pp["max_plate_to_vehicle_area"]
+
+    def _detect_plates(self, frame, objs):
+        pp = self.pp
+        vehicles = [d for d in objs if d.kind == "vehicle" and d.label != "bicycle"]
+        cands = []
+        if pp["search_in_crops"]:
+            searchable = [v for v in vehicles
+                          if v.bbox[2] - v.bbox[0] >= pp["min_vehicle_px"]]
+            found = self.plates.detect_in_boxes(
+                frame, [v.bbox for v in searchable],
+                pad=pp["vehicle_pad"], imgsz=pp["crop_imgsz"])
+            for p in found:
+                v = searchable[p.extra.pop("src_box")]
+                if self._plate_ok(p, v):
+                    cands.append(p)
+        else:
+            for p in self.plates.detect(frame):
+                v = self._owner(p, vehicles)
+                if v is None:
+                    if pp["require_vehicle"]:
+                        continue
+                elif not self._plate_ok(p, v):
+                    continue
+                cands.append(p)
+        return nms(cands, pp["nms_iou"])
+
+    def _link_plates(self, dets):
+        vehicles = [(i, d) for i, d in enumerate(dets) if d.kind == "vehicle"]
+        for p in dets:
+            if p.kind != "plate":
+                continue
+            inside = [(i, v) for i, v in vehicles if _center_inside(p.bbox, v.bbox)]
+            if inside:
+                i, v = min(inside, key=lambda iv: _area(iv[1].bbox))
+                p.linked_vehicle = i
+                if v.track_id is not None:
+                    p.extra["vehicle_track_id"] = v.track_id
+
+    def _read_once(self, img) -> PlateRead:
+        rd = getattr(self.reader, "read_detailed", None)
+        return rd(img) if rd else PlateRead(str(self.reader.read(img)))
+
+    def _ocr(self, crop) -> PlateRead:
+        """Single-row plates are read whole; near-square (two-row) plates are
+        split into rows and concatenated."""
+        h, w = crop.shape[:2]
+        if w / h >= self.pp["two_row_max_aspect"]:
+            return self._read_once(crop)
+        mid, ov = h // 2, max(1, int(h * 0.04))
+        a, b = self._read_once(crop[: mid + ov]), self._read_once(crop[mid - ov:])
+        alts = None
+        if a.alts and b.alts:
+            alts = a.alts[: len(a.text)] + b.alts[: len(b.text)]
+        return PlateRead(a.text + b.text, alts)
+
+    def _voter(self, d, tracking):
+        v = self.pp["voting"]
+        if not tracking:
+            v = {**v, **self.pp["image_mode"]}
+        args = dict(min_reads=v["min_reads"], min_share=v["min_share"], window=v["window"],
+                    invalid_weight=v["invalid_weight"], stable_share=v["stable_share"])
+        if tracking and d.track_id is not None:
+            if d.track_id not in self.voters:
+                self.voters[d.track_id] = PlateVoter(**args)
+            return self.voters[d.track_id]
+        return PlateVoter(**args)
+
+    def _read_plates(self, frame, dets, tracking):
+        pp = self.pp
+        for d in dets:
+            if d.kind != "plate":
+                continue
+            d.is_new = False
+            d.extra["plate_confirmed"] = False
+            if self.reader is None:
+                d.extra["plate_status"] = "ocr_unavailable"
+                continue
+            voter = self._voter(d, tracking)
+            skip = (tracking and voter.stable
+                    and self._frame_no % pp["voting"]["reread_every"] != 0)
+            if skip:
+                d.extra["plate_status"] = "tracked"
+            else:
+                crop = crop_box(frame, d.bbox, pp["ocr_pad"])
+                ok, weight, info = assess(crop, pp["quality"])
+                d.extra["quality"] = info
+                if not ok:
+                    d.extra["plate_status"] = info.get("reason", "low_quality")
+                else:
+                    read = self._ocr(crop)
+                    m = self.rules.fit(read.text, read.alts)
+                    d.extra["plate_raw"] = read.text
+                    voter.add(m.text if m else None, weight * (m.score if m else 1.0))
+                    d.extra["plate_status"] = "reading"
+            res = voter.result()
+            d.extra["plate_candidate"] = res.text
+            d.extra["plate_conf"] = round(float(res.share), 3)
+            d.extra["plate_reads"] = int(res.reads)
+            if res.confirmed:
+                d.extra["plate_text"] = res.text
+                d.extra["plate_confirmed"] = True
+                d.extra["plate_status"] = "confirmed"
+                if not voter.announced:
+                    voter.announced = True
+                    d.is_new = True
+
+    # ------------------------------------------------------------------
     def process(self, frame, camera_id=None, use_cooldown=True):
-        dets = self.analyse(frame)
+        """Analyse + persist evidence. use_cooldown=False means one-shot
+        (image) mode: no tracking, always save."""
+        tracking = self.cfg.tracking_enabled and use_cooldown
+        dets = self.analyse(frame, tracking=tracking)
         if not dets:
             return None
-        now = time.monotonic()
-        if use_cooldown:
+        if tracking:
+            if not any(d.is_new for d in dets):
+                return {"suppressed": True}
+        elif use_cooldown:
+            now = time.monotonic()
             kinds = {d.kind for d in dets}
             fresh = {k for k in kinds
-                     if now - self._last_event.get(k, -1e9) >= settings.cooldown_seconds}
+                     if now - self._last_event.get(k, -1e9) >= self.cfg.cooldown_seconds}
             if not fresh:
                 return {"suppressed": True}
             for k in fresh:
                 self._last_event[k] = now
-        meta, folder = save_event(frame, dets, camera_id or settings.camera_id)
+        from app.evidence import save_event   # lazy: keeps the core testable without cv/IO deps
+        meta, folder = save_event(frame, dets, camera_id or self.cfg.camera_id)
         meta["folder"] = str(folder)
         return meta

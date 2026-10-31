@@ -1,5 +1,10 @@
-"""Vehicle + animal detection with a Hugging Face pretrained model
-(default: PekingU/rtdetr_r50vd, COCO classes, Apache-2.0)."""
+"""Vehicle + animal + person detection with a Hugging Face pretrained model
+(default: PekingU/rtdetr_r50vd, COCO classes, Apache-2.0).
+
+`conf` here is only the FLOOR passed to the model; the real per-class
+thresholds are applied afterwards in app.postprocess (profile.json)."""
+import logging
+
 import cv2
 import torch
 from PIL import Image
@@ -8,15 +13,24 @@ from transformers import AutoImageProcessor, AutoModelForObjectDetection
 from app.config import ANIMAL_CLASSES, PERSON_CLASSES, VEHICLE_CLASSES
 from app.types import Detection
 
+log = logging.getLogger("gate_ai.objects")
+
 
 class HFObjectDetector:
-    def __init__(self, model_id: str, conf: float):
+    def __init__(self, model_id: str, conf: float, fp16: bool = False):
         self.conf = conf
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.fp16 = bool(fp16) and self.device == "cuda"
         self.processor = AutoImageProcessor.from_pretrained(model_id)
         self.model = AutoModelForObjectDetection.from_pretrained(model_id)
         self.model.to(self.device).eval()
+        if self.fp16:
+            self.model.half()
         self.id2label = self.model.config.id2label
+        log.info("object detector %s on %s (fp16=%s)", model_id, self.device, self.fp16)
+        if self.device == "cpu":
+            log.warning("CUDA not available: object detection runs on CPU "
+                        "(seconds per frame). This is the usual cause of multi-second frame times.")
 
     def classes(self):
         return sorted(set(self.id2label.values()))
@@ -26,12 +40,17 @@ class HFObjectDetector:
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         img = Image.fromarray(rgb)
         inputs = self.processor(images=img, return_tensors="pt").to(self.device)
+        if self.fp16:
+            inputs["pixel_values"] = inputs["pixel_values"].half()
         outputs = self.model(**inputs)
         res = self.processor.post_process_object_detection(
             outputs, threshold=self.conf,
             target_sizes=torch.tensor([img.size[::-1]]).to(self.device))[0]
+        scores = res["scores"].float().cpu().tolist()
+        labels = res["labels"].cpu().tolist()
+        boxes = res["boxes"].float().cpu().tolist()
         dets = []
-        for score, label, box in zip(res["scores"], res["labels"], res["boxes"]):
+        for score, label, box in zip(scores, labels, boxes):
             name = self.id2label[int(label)]
             if name in VEHICLE_CLASSES:
                 kind = "vehicle"
@@ -41,6 +60,5 @@ class HFObjectDetector:
                 kind = "person"
             else:
                 continue
-            dets.append(Detection(kind, name, float(score),
-                                  tuple(float(v) for v in box.tolist())))
+            dets.append(Detection(kind, name, float(score), tuple(float(v) for v in box)))
         return dets

@@ -35,7 +35,7 @@ def save_event(frame, dets, camera_id, out_dir=None):
     for i, det in enumerate(dets):
         x1, y1, x2, y2 = map(int, det.bbox)
         colour = {"vehicle": (255, 160, 0), "animal": (0, 200, 0),
-                                    "plate": (0, 0, 255), "person": (0, 255, 255)}[det.kind]
+                                    "plate": (0, 0, 255), "person": (0, 255, 255), "face": (255, 0, 255)}[det.kind]
         cv2.rectangle(ann, (x1, y1), (x2, y2), colour, 2)
         cv2.putText(ann, f"{det.extra.get('text') or det.kind + ':' + det.label} {det.confidence:.2f}",
                     (x1, max(15, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, colour, 2)

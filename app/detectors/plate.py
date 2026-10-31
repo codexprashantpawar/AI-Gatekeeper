@@ -1,10 +1,11 @@
-"""Number-plate DETECTION only (no OCR). Uses the pretrained HF plate
-detector weights (best.pt) you cloned."""
+"""Number-plate DETECTION (YOLO weights) and plate-text RECOGNITION (fast-plate-ocr)."""
+import logging
 from pathlib import Path
 
 from app.config import settings
-from app.config import settings
-from app.types import Detection
+from app.types import Detection, PlateRead
+
+log = logging.getLogger("gate_ai.plate")
 
 
 class PlateDetector:
@@ -18,21 +19,91 @@ class PlateDetector:
     def classes(self):
         return dict(self.model.names)
 
-    def detect(self, frame_bgr):
+    def _dets(self, result, dx=0.0, dy=0.0, extra=None):
         out = []
-        for b in self.model(frame_bgr, conf=self.conf, imgsz=settings.plate_imgsz,
-                            verbose=False)[0].boxes:
-            out.append(Detection("plate", self.model.names[int(b.cls[0])],
-                                 float(b.conf[0]),
-                                 tuple(float(v) for v in b.xyxy[0].tolist())))
+        for b in result.boxes:
+            x1, y1, x2, y2 = (float(v) for v in b.xyxy[0].tolist())
+            out.append(Detection("plate", self.model.names[int(b.cls[0])], float(b.conf[0]),
+                                 (x1 + dx, y1 + dy, x2 + dx, y2 + dy),
+                                 extra=dict(extra or {})))
+        return out
+
+    def detect(self, frame_bgr, imgsz=None):
+        imgsz = imgsz or settings.plate_imgsz
+        return self._dets(self.model(frame_bgr, conf=self.conf, imgsz=imgsz, verbose=False)[0])
+
+    def detect_in_boxes(self, frame_bgr, boxes, pad: float = 0.05, imgsz: int = 640):
+        """Search for plates only inside the given (vehicle) boxes, one batched call.
+        Small plates get far more pixels this way than in a full-frame pass.
+        Each result carries extra['src_box'] = index into `boxes`."""
+        h, w = frame_bgr.shape[:2]
+        crops, origins, src = [], [], []
+        for i, (x1, y1, x2, y2) in enumerate(boxes):
+            bw, bh = x2 - x1, y2 - y1
+            cx1, cy1 = max(0, int(x1 - bw * pad)), max(0, int(y1 - bh * pad))
+            cx2, cy2 = min(w, int(x2 + bw * pad)), min(h, int(y2 + bh * pad))
+            if cx2 - cx1 < 8 or cy2 - cy1 < 8:
+                continue
+            crops.append(frame_bgr[cy1:cy2, cx1:cx2])
+            origins.append((cx1, cy1))
+            src.append(i)
+        if not crops:
+            return []
+        out = []
+        results = self.model(crops, conf=self.conf, imgsz=imgsz, verbose=False)
+        for r, (ox, oy), i in zip(results, origins, src):
+            out += self._dets(r, ox, oy, {"src_box": i})
         return out
 
 
 class PlateReader:
-    # its confidence stays ~0.99 even on wrong reads, so no confidence gate here
+    """OCR wrapper. Its own confidence stays ~0.99 even on wrong reads, so no
+    confidence gate here: correctness is decided by grammar + temporal voting
+    in the pipeline. When the installed fast-plate-ocr exposes per-character
+    probabilities, the top alternatives per position are returned so the
+    grammar corrector can pick evidence-backed fixes (see scripts/probe_ocr.py)."""
+
     def __init__(self, model):
         from fast_plate_ocr import LicensePlateRecognizer
         self.m = LicensePlateRecognizer(model)
+        self._alphabet = self._find_alphabet()
+        if self._alphabet is None:
+            log.info("PlateReader: per-character alternatives unavailable (alphabet not found)")
 
-    def read(self, img):
-        return self.m.run(img)[0].plate if img.size else ""
+    def _find_alphabet(self):
+        for chain in (("config", "alphabet"), ("ocr_model", "config", "alphabet"),
+                      ("model_config", "alphabet"), ("alphabet",)):
+            obj = self.m
+            for attr in chain:
+                obj = getattr(obj, attr, None)
+                if obj is None:
+                    break
+            if isinstance(obj, str) and obj:
+                return obj
+        return None
+
+    def _alts(self, pred, text, k: int = 3):
+        probs = getattr(pred, "char_probs", None)
+        if probs is None or self._alphabet is None:
+            return None
+        try:
+            import numpy as np
+            p = np.asarray(probs)
+            if p.ndim != 2 or p.shape[1] != len(self._alphabet) or p.shape[0] < len(text):
+                return None
+            return [{self._alphabet[j]: float(row[j]) for j in np.argsort(row)[::-1][:k]}
+                    for row in p[:len(text)]]
+        except Exception:  # never let optional extras break reading
+            return None
+
+    def read_detailed(self, img) -> PlateRead:
+        if img is None or img.size == 0:
+            return PlateRead("")
+        pred = self.m.run(img)[0]
+        text = getattr(pred, "plate", pred)
+        text = text if isinstance(text, str) else str(text)
+        text = text.rstrip("_ ")
+        return PlateRead(text, self._alts(pred, text), getattr(pred, "region", None))
+
+    def read(self, img) -> str:          # backward compatible
+        return self.read_detailed(img).text

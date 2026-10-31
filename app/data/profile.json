@@ -1,0 +1,144 @@
+{
+  "_comment": "Every tunable rule lives here, not in code. Numbers are starting points: calibrate them on labelled gate footage with scripts/evaluate.py, then commit this file with the run's metrics.",
+
+  "detector": {
+    "default_conf": 0.5,
+    "class_conf": {
+      "person": 0.6,
+      "car": 0.5,
+      "truck": 0.5,
+      "bus": 0.5,
+      "motorcycle": 0.4,
+      "motorbike": 0.4,
+      "bicycle": 0.45,
+      "dog": 0.5,
+      "cat": 0.5
+    },
+    "min_box_area_frac": 0.0003,
+    "tiling": {
+      "_comment": "Finds small/far objects by also detecting on overlapping crops. enabled = single images, enabled_video = video/live. Costs (rows*cols+1) detector calls per frame: GPU only for video.",
+      "enabled": true,
+      "enabled_video": false,
+      "rows": 2,
+      "cols": 2,
+      "overlap": 0.2,
+      "include_full_frame": true,
+      "merge_ios": 0.8
+    },
+    "group_nms_iou": 0.7,
+    "cross_suppress": {
+      "container_labels": ["car", "truck", "bus"],
+      "contained_labels": ["person"],
+      "containment": 0.8,
+      "max_contained_conf": 0.85
+    }
+  },
+
+  "face": {
+    "repo": "public-data/insightface",
+    "det_file": "models/buffalo_l/det_10g.onnx",
+    "rec_file": "models/buffalo_l/w600k_r50.onnx",
+    "det_size": 640,
+    "det_conf": 0.5,
+    "nms_iou": 0.4,
+    "min_face_px": 40,
+    "match_threshold": 0.4,
+    "gallery_dir": "faces"
+  },
+
+  "tracking": {
+    "iou": 0.3,
+    "min_hits": 3,
+    "max_age": 8,
+    "coast": 1,
+    "alpha": 0.6,
+    "conf_alpha": 0.5
+  },
+
+  "plate": {
+    "require_vehicle": true,
+    "search_in_crops": false,
+    "crop_imgsz": 640,
+    "min_vehicle_px": 80,
+    "vehicle_pad": 0.05,
+    "max_plate_to_vehicle_area": 0.25,
+    "nms_iou": 0.5,
+    "ocr_pad": 0.08,
+    "two_row_max_aspect": 2.2,
+
+    "quality": {
+      "min_width": 48,
+      "min_height": 14,
+      "min_aspect": 1.0,
+      "max_aspect": 8.0,
+      "min_sharpness": 12.0,
+      "ref_sharpness": 120.0,
+      "ref_width": 120,
+      "norm_width": 128
+    },
+
+    "voting": {
+      "min_reads": 3,
+      "min_share": 0.5,
+      "window": 20,
+      "invalid_weight": 0.5,
+      "stable_share": 0.8,
+      "reread_every": 5
+    },
+
+    "image_mode": {
+      "min_reads": 1,
+      "min_share": 0.0
+    },
+
+    "rules": {
+      "max_edit_cost": 2.0,
+      "ignore_chars": "_-. ",
+      "regions": [
+        "AN", "AP", "AR", "AS", "BR", "CG", "CH", "DD", "DL", "DN", "GA", "GJ",
+        "HP", "HR", "JH", "JK", "KA", "KL", "LA", "LD", "MH", "ML", "MN", "MP",
+        "MZ", "NL", "OD", "OR", "PB", "PY", "RJ", "SK", "TG", "TN", "TR", "TS",
+        "UA", "UK", "UP", "WB"
+      ],
+      "confusions": {
+        "to_alpha": {
+          "0": ["O", "D", "Q"], "1": ["I", "L"], "2": ["Z"], "4": ["A"],
+          "5": ["S"], "6": ["G"], "7": ["T"], "8": ["B"]
+        },
+        "to_digit": {
+          "O": ["0"], "D": ["0"], "Q": ["0"], "I": ["1"], "L": ["1"], "Z": ["2"],
+          "A": ["4"], "S": ["5"], "G": ["6"], "T": ["7"], "B": ["8"]
+        }
+      },
+      "templates": [
+        {
+          "name": "IN_standard",
+          "segments": [
+            {"kind": "alpha", "min": 2, "max": 2, "region": true},
+            {"kind": "digit", "min": 2, "max": 2},
+            {"kind": "alpha", "min": 1, "max": 3},
+            {"kind": "digit", "min": 4, "max": 4}
+          ]
+        },
+        {
+          "name": "IN_legacy_no_series",
+          "penalty": 0.5,
+          "segments": [
+            {"kind": "alpha", "min": 2, "max": 2, "region": true},
+            {"kind": "digit", "min": 2, "max": 2},
+            {"kind": "digit", "min": 4, "max": 4}
+          ]
+        },
+        {
+          "name": "IN_BH_series",
+          "segments": [
+            {"kind": "digit", "min": 2, "max": 2},
+            {"kind": "literal", "value": "BH"},
+            {"kind": "digit", "min": 4, "max": 4},
+            {"kind": "alpha", "min": 1, "max": 2}
+          ]
+        }
+      ]
+    }
+  }
+}
