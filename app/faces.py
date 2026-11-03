@@ -1,5 +1,6 @@
 """Face detection (SCRFD) + recognition (ArcFace) on the HF buffalo_l ONNX models, and a face gallery."""
 import json
+import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -97,11 +98,28 @@ class FaceEngine:
         return self.embed(img, fs)
 
 
+def quality(img, f, c):
+    x1, y1, x2, y2 = f.bbox
+    if min(x2 - x1, y2 - y1) < c["min_px"]:
+        return "face too small"
+    if f.score < c["min_det"]:
+        return "low detection confidence"
+    k = f.kps
+    mid = (k[0] + k[1]) / 2
+    if abs(k[2][0] - mid[0]) / max(float(np.linalg.norm(k[1] - k[0])), 1e-6) > c["max_yaw"]:
+        return "head turned too far"
+    g = cv2.cvtColor(align(img, k), cv2.COLOR_BGR2GRAY)
+    if cv2.Laplacian(g, cv2.CV_64F).var() < c["min_sharp"]:
+        return "image too blurry"
+    return None
+
+
 class Gallery:
     def __init__(self, root=None, thr=None):
         c = face_cfg()
         self.dir = Path(root or settings.output_dir / c["gallery_dir"])
         self.thr = c["match_threshold"] if thr is None else thr
+        self.margin, self.enroll = c.get("margin", 0), c.get("enroll")
         self.f = self.dir / "gallery.npz"
         self.lock = threading.RLock()
         self.names, self.embs = [], np.zeros((0, 512), np.float32)
@@ -125,13 +143,61 @@ class Gallery:
                             img[max(0, y1):min(h, y2), max(0, x1):min(w, x2)])
             self.save()
 
+    def try_add(self, name, face, img):
+        e = self.enroll
+        why = quality(img, face, e)
+        if why:
+            return why
+        with self.lock:
+            mine = [i for i, n in enumerate(self.names) if n == name]
+            if len(mine) >= e["max_per_person"]:
+                return f"{e['max_per_person']} angles already saved"
+            if mine and float((self.embs[mine] @ face.emb).max()) >= e["dup_sim"]:
+                return "same angle already saved, turn your head a little"
+            self.add(name, face, img)
+        return None
+
     def match(self, emb):
         with self.lock:
             if not len(self.names):
                 return None, 0.0
             sims = self.embs @ emb
-            i = int(sims.argmax())
-            return (self.names[i] if sims[i] >= self.thr else None), float(sims[i])
+            best = {}
+            for n, s in zip(self.names, sims):
+                best[n] = max(best.get(n, -1.0), float(s))
+            top = sorted(best.items(), key=lambda kv: -kv[1])
+            n, s = top[0]
+            ok = s >= self.thr and (len(top) < 2 or s - top[1][1] >= self.margin)
+            return (n if ok else None), s
+
+    def enroll_step(self, en, fs, img, now):
+        if fs:
+            x = max(fs, key=lambda b: (b.bbox[2] - b.bbox[0]) * (b.bbox[3] - b.bbox[1]))
+            why = self.try_add(en["name"], x, img)
+            if why:
+                en["why"][why] = en["why"].get(why, 0) + 1
+            else:
+                en["saved"] += 1
+            msg = f"enrolling {en['name']}: {en['saved']}/{en['shots']} saved ({why or 'good angle'})"
+        else:
+            msg = f"enrolling {en['name']}: {en['saved']}/{en['shots']} saved (no face seen)"
+        if en["saved"] >= en["shots"] or now > en["end"]:
+            miss = ", ".join(f"{k} x{v}" for k, v in en["why"].items())
+            return True, f"{en['name']}: {en['saved']} angle(s) saved" + (f" | skipped: {miss}" if miss else "")
+        return False, msg
+
+    def remove(self, name):
+        with self.lock:
+            keep = [i for i, n in enumerate(self.names) if n != name]
+            gone = len(self.names) - len(keep)
+            if gone:
+                self.names, self.embs = [self.names[i] for i in keep], self.embs[keep]
+                self.save()
+                pat = re.compile(rf"^{re.escape(name)}_\d+\.jpg$")
+                for f in self.dir.glob("*.jpg"):
+                    if pat.match(f.name):
+                        f.unlink()
+            return gone
 
     def clear(self):
         with self.lock:

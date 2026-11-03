@@ -43,7 +43,17 @@
     "nms_iou": 0.4,
     "min_face_px": 40,
     "match_threshold": 0.4,
-    "gallery_dir": "faces"
+        "gallery_dir": "faces",
+    "margin": 0.05,
+    "enroll": {
+      "shots": 8,
+      "min_px": 80,
+      "min_det": 0.7,
+      "max_yaw": 0.45,
+      "min_sharp": 30.0,
+      "dup_sim": 0.9,
+      "max_per_person": 10
+    }
   },
 
   "tracking": {

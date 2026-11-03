@@ -4,7 +4,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv()
+# load_dotenv() 
+load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=True)
 
 _DEFAULT_PROFILE = Path(__file__).parent / "data" / "profile.json"
 

@@ -501,7 +501,7 @@ button:hover{background:#3f3;color:#000}
 </style></head><body>
 <header><div>AI Gatekeeper v1.0 </div><div><span class="rec">&#9679; REC</span> &nbsp; <span id="clk"></span></div></header>
 <main>
-<div class="vid"><div class="stat" id="st">...</div><img src="/stream"><div class="cross"></div>
+<div class="vid"><div class="stat" id="st">...</div><img id="v"><div class="cross"></div>
 <div class="scan" id="ov"><div class="beam"></div><div class="ring"></div><b>AI SCANNING</b><i>PERSON // FACE // VEHICLE // PLATE</i></div></div>
 <side>
 <div class="card" id="plate"><h3>&gt; NUMBER PLATE</h3>
@@ -520,15 +520,16 @@ button:hover{background:#3f3;color:#000}
 <button onclick="fetch('/save',{method:'POST'})">[ SAVE EVIDENCE ]</button>
 </side></main>
 <script>
-let last=-1,lp=-1;
+let last=-1,lp=-1,lm=-1;
 const $=i=>document.getElementById(i);
 setInterval(()=>$("clk").textContent=new Date().toLocaleTimeString(),500);
 async function tick(){
  try{
   const s=await (await fetch("/api/state")).json();
     $("st").textContent=s.status.toUpperCase();
-  $("fl").textContent="registered: "+(s.faces.join(", ")||"none");
+    $("fl").innerHTML=s.faces.length?s.faces.map(n=>`<div>${n} <button data-n="${n}" onclick="del(this.dataset.n)">[ DELETE ]</button></div>`).join(""):"registered: none";
   $("ov").style.display=s.scan?"flex":"none";
+  if(s.msg[0]!==lm){lm=s.msg[0];$("fm").textContent=s.msg[1];}
   if(s.plate&&s.plate.id!==lp){lp=s.plate.id;
    $("pi").src="/img/plate?"+lp;$("pi").style.display="block";
    $("pt").textContent=s.plate.text||"UNREAD";$("pm").textContent=s.plate.time+" // conf "+s.plate.conf;}
@@ -538,6 +539,8 @@ async function tick(){
    $("ev").innerHTML=s.events.map(e=>`<div class="ev ${e.kind}"><img src="/img/${e.id}"><div><b>${(e.text||e.label).toUpperCase()}</b><span>${e.kind} // ${e.conf}<br>${e.time}</span></div></div>`).join("");}
  }catch(e){}
 }
+async function del(n){if(!confirm("Delete "+n+"?"))return;
+ $("fm").textContent=await (await fetch("/faces/delete?name="+encodeURIComponent(n),{method:"POST"})).text();}
 async function reg(){const n=$("fn").value.trim();
  if(!n){$("fm").textContent="type a name first";return;}
  $("fm").textContent=await (await fetch("/faces/register?name="+encodeURIComponent(n),{method:"POST"})).text();}
@@ -551,6 +554,12 @@ $("sc").onclick=async()=>{if(!file)return;
  try{const r=await fetch("/upload?name="+encodeURIComponent(file.name),{method:"POST",body:file});
   if(!r.ok)alert("Upload failed: "+await r.text());}
  catch(_){alert("Upload rejected (jpg/png/bmp/mp4/avi/mov/mkv only, max 500 MB)");}};
+async function vid(){
+ try{const r=await fetch("/frame.jpg?"+Date.now());
+  if(r.ok){const i=$("v"),o=i.src;i.src=URL.createObjectURL(await r.blob());if(o.startsWith("blob:"))URL.revokeObjectURL(o);}}
+ catch(e){}
+ setTimeout(vid,100);}
+vid();
 setInterval(tick,600);tick();
 </script></body></html>"""
 
@@ -584,6 +593,11 @@ class State:
                 self.plate = ev
 
 S = State()
+S.enroll, S.still, S.msg = None, False, (0, "")
+
+
+def say(t):
+    S.msg = (S.msg[0] + 1, t)
 G = Gallery()
 S.last = None
 S.scan = False
@@ -607,12 +621,15 @@ class H(BaseHTTPRequestHandler):
             self.send(PAGE.encode(), "text/html; charset=utf-8")
         elif p == "/api/state":
             with S.lock:
-                                body = json.dumps(dict(status=S.status, plate=S.plate, events=S.events, scan=S.scan, faces=list(dict.fromkeys(list(G.names)))))
+                                body = json.dumps(dict(status=S.status, plate=S.plate, events=S.events, scan=S.scan, msg=S.msg, faces=list(dict.fromkeys(list(G.names)))))
             self.send(body.encode(), "application/json")
         elif p.startswith("/img/"):
             k = p[5:]
             with S.lock:
                 b = S.imgs.get(k if k == "plate" else int(k) if k.isdigit() else -1)
+            self.send(b or b"", "image/jpeg", 200 if b else 404)
+        elif p == "/frame.jpg":
+            b = S.jpg
             self.send(b or b"", "image/jpeg", 200 if b else 404)
         elif p == "/stream":
             self.send_response(200)
@@ -625,8 +642,8 @@ class H(BaseHTTPRequestHandler):
                         self.wfile.write(b"--f\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(b))
                         self.wfile.write(b + b"\r\n")
                     time.sleep(0.04)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                pass
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as e:
+                print(time.strftime("%H:%M:%S"), "stream closed:", repr(e))
         else:
             self.send(b"", "text/plain", 404)
 
@@ -635,15 +652,23 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/save":
             S.save = True
         elif u.path == "/faces/clear":
-            G.clear()
+                        G.clear()
+        elif u.path == "/faces/delete":
+            name = re.sub(r"[^\w\- ]", "_", parse_qs(u.query).get("name", [""])[0].strip())[:40]
+            return self.send(f"deleted {G.remove(name)} saved angle(s) of {name}".encode(), "text/plain")
         elif u.path == "/faces/register":
             name = re.sub(r"[^\w\- ]", "_", parse_qs(u.query).get("name", [""])[0].strip())[:40]
             fr, fs = S.last or (None, [])
-            if not name or not fs:
-                return self.send(b"no face in the current frame, or no name", "text/plain")
+            if not name:
+                return self.send(b"type a name first", "text/plain")
+            if not S.still:
+                S.enroll = dict(name=name, shots=G.enroll["shots"], saved=0, why={}, end=time.time() + G.enroll.get("timeout", 60))
+                return self.send(f"enrolling {name}: look at the camera and slowly turn your head".encode(), "text/plain")
+            if not fs:
+                return self.send(b"no face in the current image", "text/plain")
             f = max(fs, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
-            G.add(name, f, fr)
-            return self.send(f"registered {name} ({len(fs)} face(s) seen, largest saved)".encode(), "text/plain")
+            why = G.try_add(name, f, fr)
+            return self.send((f"not saved: {why}" if why else f"saved angle {G.names.count(name)} for {name}").encode(), "text/plain")
         elif u.path == "/camera":
             S.src = S.cam
         elif u.path == "/upload":
@@ -755,7 +780,7 @@ class Detector(threading.Thread):
             t = time.time()
             still = self.reader.sync and Path(str(self.reader.url)).suffix.lower() in IMG
             try:
-                dets = self.pipe.analyse(f, tracking=not still)
+                                dets = [] if S.enroll and not still else self.pipe.analyse(f, tracking=not still)
             except Exception:
                 import traceback; traceback.print_exc()
                 dets = []
@@ -763,7 +788,13 @@ class Detector(threading.Thread):
                 if p.kind == "plate" and p.extra.get("plate_text"):
                     p.extra["text"] = p.extra["plate_text"]  # text is shown only once the plate is confirmed
             fs = self.faces.faces(f)
-            S.last = (f, fs)
+            S.last, S.still = (f, fs), still
+            en = S.enroll
+            if en and not still:
+                done, m = G.enroll_step(en, fs, f, time.time())
+                say(m)
+                if done:
+                    S.enroll = None
             for x in fs:
                 n, sim = G.match(x.emb)
                 dets.append(Detection("face", "face", sim if G.names else x.score, x.bbox,
@@ -810,6 +841,7 @@ def main():
                 detector.reset_pending = True
                 S.last = None
                 S.scan = Path(str(reader.url)).is_file()
+                S.enroll = None
             frame = reader.get()
             if frame is None:
                 time.sleep(0.03)
