@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+sqlalchemy>=2.0
+pyodbc
+pyjwt
+argon2-cffi
+python-multipart
+httpx

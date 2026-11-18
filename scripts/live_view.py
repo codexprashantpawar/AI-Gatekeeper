@@ -1,447 +1,10 @@
-# """Live web view: http://localhost:8000  (Ctrl+C = quit)"""
-# import argparse, json, os, re, sys, threading, time, webbrowser
-# from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-# from pathlib import Path
-# from urllib.parse import parse_qs, urlparse
-# sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-# import cv2
-# import torch
-# from app.config import settings
-# from app.detectors.hf_objects import HFObjectDetector
-# from app.detectors.plate import PlateDetector, PlateReader
-# from app.evidence import crop, save_event
-# from app.faces import FaceEngine, Gallery
-# from app.types import Detection
-
-# GREEN, BLUE = (0, 255, 0), (255, 140, 0)
-# FACE_OK, FACE_NO = (0, 255, 255), (80, 80, 255)
-# INFER_W = 640
-# GW, GH = 160, 90
-# MAX_EVENTS = 30
-# IMG = {".jpg", ".jpeg", ".png", ".bmp"}
-# OK_EXT = IMG | {".mp4", ".avi", ".mov", ".mkv"}
-# MAX_UP = 500 << 20
-# UP = settings.output_dir / "uploads"
-
-# PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>AI Gatekeeper</title>
-# <style>
-# *{box-sizing:border-box}
-# body{margin:0;background:#020a02;color:#33ff33;font-family:"Courier New",monospace;height:100vh;display:flex;flex-direction:column}
-# header{padding:8px 16px;border-bottom:1px solid #1a7a1a;display:flex;justify-content:space-between;font-size:14px;letter-spacing:2px}
-# .rec{color:#f33;animation:b 1s steps(2) infinite}@keyframes b{50%{opacity:0}}
-# main{flex:1;display:grid;grid-template-columns:1fr 380px;gap:10px;padding:10px;min-height:0}
-# .vid{position:relative;border:1px solid #1a7a1a;background:#000;display:flex;align-items:center;justify-content:center;min-height:0;box-shadow:0 0 18px #0f03}
-# .vid img{max-width:100%;max-height:100%}
-# .cross{position:absolute;top:50%;left:50%;width:50px;height:50px;margin:-25px;pointer-events:none;background:linear-gradient(#3f3,#3f3) center/100% 1px no-repeat,linear-gradient(#3f3,#3f3) center/1px 100% no-repeat}
-# .stat{position:absolute;left:14px;top:10px;font-size:15px;text-shadow:0 0 6px #3f3;z-index:2}
-# side{display:flex;flex-direction:column;gap:10px;min-height:0;overflow-y:auto}
-# .card{border:1px solid #1a7a1a;background:#041004;padding:10px;box-shadow:0 0 12px #0f02}
-# .card h3{margin:0 0 8px;font-size:12px;letter-spacing:3px;color:#1fb81f;font-weight:normal}
-# #plate img{width:100%;max-height:130px;object-fit:contain;background:#000;border:1px solid #145214;display:block}
-# #pt{font-size:34px;font-weight:bold;text-align:center;margin-top:8px;text-shadow:0 0 10px #3f3;letter-spacing:4px;word-break:break-all}
-# #pm{text-align:center;font-size:12px;color:#1fb81f}
-# .list{flex:1;overflow-y:auto;min-height:140px}
-# .ev{display:flex;gap:10px;margin-bottom:8px;border:1px solid #145214;padding:6px;background:#020a02}
-# .ev img{width:110px;height:70px;object-fit:cover;background:#000}
-# .ev b{display:block;font-size:14px}.ev span{font-size:12px;color:#1fb81f}
-# .ev.plate{border-color:#3f3}.ev.face{border-color:#ff0}
-# #pv img,#pv video{width:100%;max-height:110px;object-fit:contain;background:#000;border:1px solid #145214;margin:8px 0;display:block}
-# button{background:#041004;color:#3f3;border:1px solid #3f3;font-family:inherit;padding:8px;cursor:pointer;letter-spacing:2px}
-# button:hover{background:#3f3;color:#000}
-# ::-webkit-scrollbar{width:8px}::-webkit-scrollbar-thumb{background:#1a7a1a}
-# .scan{position:absolute;inset:0;z-index:1;display:none;flex-direction:column;align-items:center;justify-content:center;gap:18px;background:radial-gradient(#031a03e6,#020a02f5);overflow:hidden}
-# .scan:before{content:"";position:absolute;inset:0;background:repeating-linear-gradient(#0000 0 3px,#0f01 3px 4px)}
-# .beam{position:absolute;left:0;right:0;top:0;height:3px;background:#3f3;box-shadow:0 0 22px 8px #3f38;animation:sw 1.8s ease-in-out infinite alternate}
-# @keyframes sw{to{top:calc(100% - 3px)}}
-# .ring{position:relative;width:140px;height:140px;border:2px dashed #3f3;border-radius:50%;animation:sp 4s linear infinite}
-# .ring:after{content:"";position:absolute;inset:28px;border:2px solid #3f3;border-radius:50%;border-top-color:transparent;animation:sp 1.2s linear infinite reverse}
-# @keyframes sp{to{transform:rotate(360deg)}}
-# .scan b{font-size:22px;letter-spacing:6px;text-shadow:0 0 10px #3f3;animation:bl 1s steps(2) infinite}
-# @keyframes bl{50%{opacity:.4}}
-# .scan i{font-style:normal;font-size:12px;letter-spacing:3px;color:#1fb81f}
-# </style></head><body>
-# <header><div>AI Gatekeeper v1.0 </div><div><span class="rec">&#9679; REC</span> &nbsp; <span id="clk"></span></div></header>
-# <main>
-# <div class="vid"><div class="stat" id="st">...</div><img src="/stream"><div class="cross"></div>
-# <div class="scan" id="ov"><div class="beam"></div><div class="ring"></div><b>AI SCANNING</b><i>PERSON // FACE // VEHICLE // PLATE</i></div></div>
-# <side>
-# <div class="card" id="plate"><h3>&gt; NUMBER PLATE</h3>
-# <img id="pi" style="display:none"><div id="pt">-- -- ----</div><div id="pm">no plate yet</div></div>
-# <div class="card list"><h3>&gt; DETECTED LOG</h3><div id="ev"></div></div>
-# <div class="card"><h3>&gt; FACE REGISTER</h3>
-# <input id="fn" placeholder="name" style="width:100%;background:#000;color:#3f3;border:1px solid #145214;padding:6px;font-family:inherit;margin-bottom:6px">
-# <button onclick="reg()">[ REGISTER FACE ]</button> <button onclick="fetch('/faces/clear',{method:'POST'})">[ CLEAR ]</button>
-# <div id="fm" style="font-size:12px;margin-top:6px;color:#1fb81f"></div><div id="fl" style="font-size:12px;color:#1fb81f"></div></div>
-# <div class="card"><h3>&gt; UPLOAD VIDEO / IMAGE</h3>
-# <input type="file" id="f" accept="image/*,video/*" hidden>
-# <button onclick="document.getElementById('f').click()">[ CHOOSE FILE ]</button>
-# <div id="pv"></div>
-# <button id="sc" style="display:none">[ SCAN ]</button></div>
-# <button onclick="fetch('/camera',{method:'POST'})">[ LIVE CAMERA ]</button>
-# <button onclick="fetch('/save',{method:'POST'})">[ SAVE EVIDENCE ]</button>
-# </side></main>
-# <script>
-# let last=-1,lp=-1;
-# const $=i=>document.getElementById(i);
-# setInterval(()=>$("clk").textContent=new Date().toLocaleTimeString(),500);
-# async function tick(){
-#  try{
-#   const s=await (await fetch("/api/state")).json();
-#     $("st").textContent=s.status.toUpperCase();
-#   $("fl").textContent="registered: "+(s.faces.join(", ")||"none");
-#   $("ov").style.display=s.scan?"flex":"none";
-#   if(s.plate&&s.plate.id!==lp){lp=s.plate.id;
-#    $("pi").src="/img/plate?"+lp;$("pi").style.display="block";
-#    $("pt").textContent=s.plate.text||"UNREAD";$("pm").textContent=s.plate.time+" // conf "+s.plate.conf;}
-#   if(!s.plate&&lp!==-1){lp=-1;$("pi").style.display="none";$("pt").textContent="-- -- ----";$("pm").textContent="no plate yet";}
-#   const top=s.events.length?s.events[0].id:-1;
-#   if(top!==last){last=top;
-#    $("ev").innerHTML=s.events.map(e=>`<div class="ev ${e.kind}"><img src="/img/${e.id}"><div><b>${(e.text||e.label).toUpperCase()}</b><span>${e.kind} // ${e.conf}<br>${e.time}</span></div></div>`).join("");}
-#  }catch(e){}
-# }
-# async function reg(){const n=$("fn").value.trim();
-#  if(!n){$("fm").textContent="type a name first";return;}
-#  $("fm").textContent=await (await fetch("/faces/register?name="+encodeURIComponent(n),{method:"POST"})).text();}
-# let file=null;
-# $("f").onchange=e=>{file=e.target.files[0];if(!file)return;
-#  const u=URL.createObjectURL(file);
-#  $("pv").innerHTML=/(mp4|avi|mov|mkv)$/i.test(file.name)?`<video src="${u}" muted controls></video>`:`<img src="${u}">`;
-#  $("sc").style.display="block";};
-# $("sc").onclick=async()=>{if(!file)return;
-#  $("st").textContent="SCANNING "+file.name+"...";
-#  try{const r=await fetch("/upload?name="+encodeURIComponent(file.name),{method:"POST",body:file});
-#   if(!r.ok)alert("Upload failed: "+await r.text());}
-#  catch(_){alert("Upload rejected (jpg/png/bmp/mp4/avi/mov/mkv only, max 500 MB)");}};
-# setInterval(tick,600);tick();
-# </script></body></html>"""
-
-
-# class State:
-#     def __init__(self):
-#         self.lock = threading.Lock()
-#         self.jpg, self.status, self.ms = None, "starting", 0
-#         self.events, self.imgs, self.plate = [], {}, None
-#         self.nid, self.save = 0, False
-#         self.src, self.cam, self.label = None, "", "CAMERA"
-
-#     def add(self, d, img):
-#         if img.size == 0:
-#             return
-#         ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
-#         if not ok:
-#             return
-#         text = d.extra.get("text") or ""
-#         with self.lock:
-#             self.nid += 1
-#             ev = dict(id=self.nid, kind=d.kind, label=d.label, text=text,
-#                       conf=f"{d.confidence:.0%}", time=time.strftime("%H:%M:%S"))
-#             self.imgs[self.nid] = buf.tobytes()
-#             self.events.insert(0, ev)
-#             for old in self.events[MAX_EVENTS:]:
-#                 self.imgs.pop(old["id"], None)
-#             del self.events[MAX_EVENTS:]
-#             if d.kind == "plate":
-#                 self.imgs["plate"] = self.imgs[self.nid]
-#                 self.plate = ev
-
-# S = State()
-# G = Gallery()
-# S.last = None
-# S.scan = False
-
-
-# class H(BaseHTTPRequestHandler):
-#     def log_message(self, *a):
-#         pass
-
-#     def send(self, body, ctype, code=200):
-#         self.send_response(code)
-#         self.send_header("Content-Type", ctype)
-#         self.send_header("Content-Length", str(len(body)))
-#         self.send_header("Cache-Control", "no-store")
-#         self.end_headers()
-#         self.wfile.write(body)
-
-#     def do_GET(self):
-#         p = self.path.split("?")[0]
-#         if p == "/":
-#             self.send(PAGE.encode(), "text/html; charset=utf-8")
-#         elif p == "/api/state":
-#             with S.lock:
-#                                 body = json.dumps(dict(status=S.status, plate=S.plate, events=S.events, scan=S.scan, faces=list(dict.fromkeys(list(G.names)))))
-#             self.send(body.encode(), "application/json")
-#         elif p.startswith("/img/"):
-#             k = p[5:]
-#             with S.lock:
-#                 b = S.imgs.get(k if k == "plate" else int(k) if k.isdigit() else -1)
-#             self.send(b or b"", "image/jpeg", 200 if b else 404)
-#         elif p == "/stream":
-#             self.send_response(200)
-#             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=f")
-#             self.end_headers()
-#             try:
-#                 while True:
-#                     b = S.jpg
-#                     if b:
-#                         self.wfile.write(b"--f\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(b))
-#                         self.wfile.write(b + b"\r\n")
-#                     time.sleep(0.04)
-#             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-#                 pass
-#         else:
-#             self.send(b"", "text/plain", 404)
-
-#     def do_POST(self):
-#         u = urlparse(self.path)
-#         if u.path == "/save":
-#             S.save = True
-#         elif u.path == "/faces/clear":
-#             G.clear()
-#         elif u.path == "/faces/register":
-#             name = re.sub(r"[^\w\- ]", "_", parse_qs(u.query).get("name", [""])[0].strip())[:40]
-#             fr, fs = S.last or (None, [])
-#             if not name or not fs:
-#                 return self.send(b"no face in the current frame, or no name", "text/plain")
-#             f = max(fs, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
-#             G.add(name, f, fr)
-#             return self.send(f"registered {name} ({len(fs)} face(s) seen, largest saved)".encode(), "text/plain")
-#         elif u.path == "/camera":
-#             S.src = S.cam
-#         elif u.path == "/upload":
-#             n = int(self.headers.get("Content-Length") or 0)
-#             name = re.sub(r"[^\w.\-]", "_", Path(parse_qs(u.query).get("name", [""])[0]).name)
-#             if Path(name).suffix.lower() not in OK_EXT or not 0 < n <= MAX_UP:
-#                 return self.send(b"unsupported file type or size", "text/plain", 400)
-#             UP.mkdir(parents=True, exist_ok=True)
-#             dst = UP / f"{int(time.time())}_{name}"
-#             with open(dst, "wb") as f:
-#                 while n:
-#                     b = self.rfile.read(min(1 << 20, n))
-#                     if not b:
-#                         break
-#                     f.write(b)
-#                     n -= len(b)
-#             S.src = str(dst)
-#         self.send(b"ok", "text/plain")
-
-
-# def gray(f):
-#     return cv2.resize(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), (GW, GH)).astype("float32")
-
-
-# def brackets(img, x1, y1, x2, y2, col, t=2):
-#     n = max(14, min(x2 - x1, y2 - y1) // 4)
-#     for x, y, sx, sy in ((x1, y1, 1, 1), (x2, y1, -1, 1), (x1, y2, 1, -1), (x2, y2, -1, -1)):
-#         cv2.line(img, (x, y), (x + sx * n, y), col, t)
-#         cv2.line(img, (x, y), (x, y + sy * n), col, t)
-
-
-# class Reader(threading.Thread):
-#     """Keeps only the newest camera frame, so the display never lags."""
-
-#     def __init__(self, url):
-#         super().__init__(daemon=True)
-#         self.url = int(url) if str(url).isdigit() else url
-#         self.frame, self.lock = None, threading.Lock()
-#         self.stop, self.ok = False, False
-#         self.seq = self.seen = 0
-#         self.sync = False
-
-#     def run(self):
-#         while not self.stop:
-#             url = self.url
-#             local = self.sync = Path(str(url)).is_file()
-#             if local and Path(str(url)).suffix.lower() in IMG:
-#                 with self.lock:
-#                     self.frame = cv2.imread(str(url))
-#                     self.seq += 1
-#                 self.ok = self.frame is not None
-#                 while not self.stop and self.url == url:
-#                     time.sleep(0.1)
-#                 continue
-#             cap = cv2.VideoCapture(url)
-#             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-#             if not cap.isOpened():
-#                 self.ok = False
-#                 time.sleep(1)
-#                 continue
-#             fps = cap.get(cv2.CAP_PROP_FPS) or 25
-#             while not self.stop and self.url == url:
-#                 ok, f = cap.read()
-#                 if not ok:
-#                     self.ok = local  # a file just ended: play it again
-#                     break
-#                 with self.lock:
-#                     self.frame = f
-#                     self.seq += 1
-#                 self.ok = True
-#                 if local:  # file: hold until the AI has seen this frame, then skip ahead to stay in real time
-#                     t = time.time()
-#                     while self.seen < self.seq and not self.stop and self.url == url and time.time() - t < 15:
-#                         time.sleep(0.02)
-#                     for _ in range(int((time.time() - t) * fps)):
-#                         cap.grab()
-#             cap.release()
-
-#     def get(self):
-#         with self.lock:
-#             return None if self.frame is None else self.frame.copy()
-
-
-# class Detector(threading.Thread):
-#     """Runs AI in the background on the latest frame."""
-
-#     def __init__(self, reader):
-#         super().__init__(daemon=True)
-#         self.reader, self.stop = reader, False
-#         self.objs = HFObjectDetector(settings.hf_object_model, settings.conf_objects)
-#         self.plates = PlateDetector(settings.plate_weights, settings.conf_plate)
-#         self.ocr = PlateReader(settings.ocr_model)
-#         self.faces = FaceEngine()
-#         self.out, self.ms = ([], None, 0), 0
-
-#     def run(self):
-#         while not self.stop:
-#             f = self.reader.get()
-#             if f is None:
-#                 time.sleep(0.05)
-#                 continue
-#             seq = self.reader.seq
-#             t = time.time()
-#             h, w = f.shape[:2]
-#             s = INFER_W / w if w > INFER_W else 1.0
-#             small = cv2.resize(f, (int(w * s), int(h * s))) if s < 1 else f
-#             dets = [Detection(d.kind, d.label, d.confidence, tuple(v / s for v in d.bbox))
-#                     for d in self.objs.detect(small)]
-#             for p in self.plates.detect(f):
-#                 p.extra["text"] = self.ocr.read(crop(f, p.bbox, 0.1))
-#                 dets.append(p)
-#             fs = self.faces.faces(f)
-#             S.last = (f, fs)
-#             for x in fs:
-#                 n, sim = G.match(x.emb)
-#                 dets.append(Detection("face", "face", sim if G.names else x.score, x.bbox,
-#                                       extra={"text": (n or "UNKNOWN") if G.names else "FACE", "known": n is not None}))
-#             self.out = (dets, gray(f), t)
-#             self.ms = int((time.time() - t) * 1000)
-#             self.reader.seen = seq
-
-
-# def main():
-#     ap = argparse.ArgumentParser()
-#     ap.add_argument("--url", default=settings.camera_url.rstrip("/") + "/video",
-#                     help="phone URL, .../video stream, RTSP, or 0 for laptop webcam")
-#     ap.add_argument("--port", type=int, default=8000)
-#     a = ap.parse_args()
-
-#     torch.set_num_threads(max(1, (os.cpu_count() or 4) - 2))
-#     reader = Reader(a.url)
-#     S.cam = reader.url
-#     reader.start()
-#     detector = Detector(reader)
-#     detector.start()
-#     srv = ThreadingHTTPServer(("127.0.0.1", a.port), H)
-#     srv.daemon_threads = True
-#     threading.Thread(target=srv.serve_forever, daemon=True).start()
-#     url = f"http://localhost:{a.port}"
-#     print(f"Live view running at {url}  (Ctrl+C = quit)")
-#     webbrowser.open(url)
-
-#     last = {}
-#     try:
-#         while True:
-#             if S.src:
-#                 reader.url, S.src = S.src, None
-#                 S.label = "CAMERA" if reader.url == S.cam else Path(reader.url).name.split("_", 1)[-1]
-#                 last.clear()
-#                 with S.lock:
-#                     S.events.clear()
-#                     S.imgs.clear()
-#                     S.plate = None
-#                 with reader.lock:
-#                     reader.frame = None
-#                 detector.out = ([], None, 0)
-#                 S.last = None
-#                 S.scan = Path(str(reader.url)).is_file()
-#             frame = reader.get()
-#             if frame is None:
-#                 time.sleep(0.03)
-#                 continue
-#             if reader.sync and reader.seen < reader.seq:  # uploaded file: show a frame only with its own boxes
-#                 S.status = f"scanning {S.label}..."
-#                 time.sleep(0.02)
-#                 continue
-#             dets, ref, t0 = detector.out
-#             h, w = frame.shape[:2]
-#             (dx, dy), resp = cv2.phaseCorrelate(ref, gray(frame)) if ref is not None and not reader.sync else ((0, 0), 1)
-#             if not reader.sync and (time.time() - t0 > 5 or resp < 0.05):
-#                 dets = []
-#             dx, dy = dx * w / GW, dy * h / GH
-#             dets = [Detection(d.kind, d.label, d.confidence,
-#                               (d.bbox[0] + dx, d.bbox[1] + dy, d.bbox[2] + dx, d.bbox[3] + dy),
-#                               extra=d.extra) for d in dets]
-
-#             view = frame.copy()
-#             now = time.time()
-#             for d in dets:
-#                 x1, y1, x2, y2 = map(int, d.bbox)
-#                 col = (FACE_OK if d.extra.get("known") else FACE_NO) if d.kind == "face" else BLUE if d.kind == "vehicle" else GREEN
-#                 brackets(view, x1 + 5, y1 + 5, x2 + 5, y2 + 5, (0, 70, 0), 3)
-#                 brackets(view, x1, y1, x2, y2, col, 3)
-#                 tag = d.extra.get("text") or ("number plate" if d.kind == "plate" else d.label)
-#                 txt = f"{tag.upper()} {d.confidence:.0%}"
-#                 (tw, th), _ = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 1)
-#                 y0 = max(th + 12, y1)
-#                 cv2.rectangle(view, (x1, y0 - th - 12), (x1 + tw + 10, y0), col, -1)
-#                 cv2.putText(view, txt, (x1 + 5, y0 - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 1)
-
-#                 cx, cy = (d.bbox[0] + d.bbox[2]) / 2, (d.bbox[1] + d.bbox[3]) / 2
-#                 key = (d.kind, d.extra.get("text") or d.label, int(cx * 4 / w), int(cy * 4 / h))
-#                 if (key not in last) if (reader.sync and Path(str(reader.url)).suffix.lower() in IMG) else (now - last.get(key, 0) > settings.cooldown_seconds):
-#                     last[key] = now
-#                     S.add(d, crop(frame, d.bbox, 0.1))
-
-#             if not reader.ok:
-#                 st = "camera disconnected - reconnecting"
-#             elif frame.mean() < 15:
-#                 st = "image too dark / camera covered"
-#             else:
-#                 st = f"{S.label} | AI: {detector.ms} ms/frame | detections: {len(dets)}"
-
-#             if w > 1280:
-#              view = cv2.resize(view, (1280, int(h * 1280 / w)))
-#             ok, buf = cv2.imencode(".jpg", view, [cv2.IMWRITE_JPEG_QUALITY, 92])
-#             if ok:
-#                 S.jpg = buf.tobytes()
-#                 S.scan = False
-#             S.status = st
-
-#             if S.save:
-#                 meta, folder = save_event(frame, dets, settings.camera_id)
-#                 print("saved", folder)
-#             S.save = False
-#             time.sleep(0.02)
-#     except KeyboardInterrupt:
-#         pass
-#     finally:
-#         reader.stop = detector.stop = True
-#         detector.join(5)
-#         srv.shutdown()
-
-
-# if __name__ == "__main__":
-#     main()
-
-
-
-#new code 31 oct
-
 """Live web view: http://localhost:8000  (Ctrl+C = quit)"""
 import argparse, json, os, re, sys, threading, time, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 import cv2
 import torch
 from app.config import settings
@@ -462,93 +25,174 @@ OK_EXT = IMG | {".mp4", ".avi", ".mov", ".mkv"}
 MAX_UP = 500 << 20
 UP = settings.output_dir / "uploads"
 
-PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>AI Gatekeeper</title>
+PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI-IDIN</title>
+<style>@font-face{font-family:"Material Symbols Outlined";src:url(/static/icons.woff2) format("woff2")}.material-symbols-outlined{font-family:"Material Symbols Outlined";font-weight:400;font-style:normal;line-height:1;letter-spacing:normal;text-transform:none;display:inline-block;white-space:nowrap;direction:ltr;font-feature-settings:"liga";-webkit-font-smoothing:antialiased}</style>
+<script src="/static/tw.js"></script>
+<script>tailwind.config={theme:{extend:{colors:{primary:"#001229","primary-container":"#0f2744","on-primary":"#fff",secondary:"#006c49","secondary-fixed":"#6ffbbe","on-secondary-fixed-variant":"#005236","surface-container-lowest":"#fff","surface-container-low":"#eff4ff","surface-container":"#e5eeff","surface-container-high":"#dce9ff","surface-variant":"#d3e4fe","on-surface":"#0b1c30","on-surface-variant":"#44474d",error:"#ba1a1a","error-container":"#ffdad6","on-error-container":"#93000a",outline:"#74777e",background:"#f8f9ff"},fontFamily:{sans:["Inter","Segoe UI","sans-serif"],head:["Plus Jakarta Sans","Segoe UI","sans-serif"]},fontSize:{"label-sm":["11px",{lineHeight:"14px",letterSpacing:"0.04em",fontWeight:"600"}],"label-md":["12px",{lineHeight:"16px",fontWeight:"500"}],"label-lg":["14px",{lineHeight:"20px",fontWeight:"600"}],"body-md":["14px","20px"],"body-sm":["12px","16px"],"code-sm":["12px",{lineHeight:"16px",fontWeight:"500"}],"headline-sm":["16px",{lineHeight:"24px",fontWeight:"600"}],"headline-lg":["24px",{lineHeight:"32px",fontWeight:"600"}],"display-lg":["32px",{lineHeight:"40px",fontWeight:"700"}]}}}}</script>
 <style>
-*{box-sizing:border-box}
-body{margin:0;background:#020a02;color:#33ff33;font-family:"Courier New",monospace;height:100vh;display:flex;flex-direction:column}
-header{padding:8px 16px;border-bottom:1px solid #1a7a1a;display:flex;justify-content:space-between;font-size:14px;letter-spacing:2px}
-.rec{color:#f33;animation:b 1s steps(2) infinite}@keyframes b{50%{opacity:0}}
-main{flex:1;display:grid;grid-template-columns:1fr 380px;gap:10px;padding:10px;min-height:0}
-.vid{position:relative;border:1px solid #1a7a1a;background:#000;display:flex;align-items:center;justify-content:center;min-height:0;box-shadow:0 0 18px #0f03}
-.vid img{max-width:100%;max-height:100%}
-.cross{position:absolute;top:50%;left:50%;width:50px;height:50px;margin:-25px;pointer-events:none;background:linear-gradient(#3f3,#3f3) center/100% 1px no-repeat,linear-gradient(#3f3,#3f3) center/1px 100% no-repeat}
-.stat{position:absolute;left:14px;top:10px;font-size:15px;text-shadow:0 0 6px #3f3;z-index:2}
-side{display:flex;flex-direction:column;gap:10px;min-height:0;overflow-y:auto}
-.card{border:1px solid #1a7a1a;background:#041004;padding:10px;box-shadow:0 0 12px #0f02}
-.card h3{margin:0 0 8px;font-size:12px;letter-spacing:3px;color:#1fb81f;font-weight:normal}
-#plate img{width:100%;max-height:130px;object-fit:contain;background:#000;border:1px solid #145214;display:block}
-#pt{font-size:34px;font-weight:bold;text-align:center;margin-top:8px;text-shadow:0 0 10px #3f3;letter-spacing:4px;word-break:break-all}
-#pm{text-align:center;font-size:12px;color:#1fb81f}
-.list{flex:1;overflow-y:auto;min-height:140px}
-.ev{display:flex;gap:10px;margin-bottom:8px;border:1px solid #145214;padding:6px;background:#020a02}
-.ev img{width:110px;height:70px;object-fit:cover;background:#000}
-.ev b{display:block;font-size:14px}.ev span{font-size:12px;color:#1fb81f}
-.ev.plate{border-color:#3f3}.ev.face{border-color:#ff0}
-#pv img,#pv video{width:100%;max-height:110px;object-fit:contain;background:#000;border:1px solid #145214;margin:8px 0;display:block}
-button{background:#041004;color:#3f3;border:1px solid #3f3;font-family:inherit;padding:8px;cursor:pointer;letter-spacing:2px}
-button:hover{background:#3f3;color:#000}
-::-webkit-scrollbar{width:8px}::-webkit-scrollbar-thumb{background:#1a7a1a}
-.scan{position:absolute;inset:0;z-index:1;display:none;flex-direction:column;align-items:center;justify-content:center;gap:18px;background:radial-gradient(#031a03e6,#020a02f5);overflow:hidden}
-.scan:before{content:"";position:absolute;inset:0;background:repeating-linear-gradient(#0000 0 3px,#0f01 3px 4px)}
-.beam{position:absolute;left:0;right:0;top:0;height:3px;background:#3f3;box-shadow:0 0 22px 8px #3f38;animation:sw 1.8s ease-in-out infinite alternate}
+::-webkit-scrollbar{width:6px}::-webkit-scrollbar-thumb{background:#c4c6ce;border-radius:3px}
+.scan{position:absolute;inset:0;z-index:2;display:none;flex-direction:column;align-items:center;justify-content:center;gap:18px;background:radial-gradient(#0f2744e6,#001229f5);overflow:hidden;color:#6ffbbe}
+.beam{position:absolute;left:0;right:0;top:0;height:3px;background:#6ffbbe;box-shadow:0 0 22px 8px #6ffbbe55;animation:sw 1.8s ease-in-out infinite alternate}
 @keyframes sw{to{top:calc(100% - 3px)}}
-.ring{position:relative;width:140px;height:140px;border:2px dashed #3f3;border-radius:50%;animation:sp 4s linear infinite}
-.ring:after{content:"";position:absolute;inset:28px;border:2px solid #3f3;border-radius:50%;border-top-color:transparent;animation:sp 1.2s linear infinite reverse}
+.ring{width:120px;height:120px;border:3px dashed #6ffbbe;border-radius:50%;animation:sp 4s linear infinite}
 @keyframes sp{to{transform:rotate(360deg)}}
-.scan b{font-size:22px;letter-spacing:6px;text-shadow:0 0 10px #3f3;animation:bl 1s steps(2) infinite}
+.scan b{font-size:20px;letter-spacing:6px;animation:bl 1s steps(2) infinite}
 @keyframes bl{50%{opacity:.4}}
-.scan i{font-style:normal;font-size:12px;letter-spacing:3px;color:#1fb81f}
-</style></head><body>
-<header><div>AI Gatekeeper v1.0 </div><div><span class="rec">&#9679; REC</span> &nbsp; <span id="clk"></span></div></header>
-<main>
-<div class="vid"><div class="stat" id="st">...</div><img id="v"><div class="cross"></div>
-<div class="scan" id="ov"><div class="beam"></div><div class="ring"></div><b>AI SCANNING</b><i>PERSON // FACE // VEHICLE // PLATE</i></div></div>
-<side>
-<div class="card" id="plate"><h3>&gt; NUMBER PLATE</h3>
-<img id="pi" style="display:none"><div id="pt">-- -- ----</div><div id="pm">no plate yet</div></div>
-<div class="card list"><h3>&gt; DETECTED LOG</h3><div id="ev"></div></div>
-<div class="card"><h3>&gt; FACE REGISTER</h3>
-<input id="fn" placeholder="name" style="width:100%;background:#000;color:#3f3;border:1px solid #145214;padding:6px;font-family:inherit;margin-bottom:6px">
-<button onclick="reg()">[ REGISTER FACE ]</button> <button onclick="fetch('/faces/clear',{method:'POST'})">[ CLEAR ]</button>
-<div id="fm" style="font-size:12px;margin-top:6px;color:#1fb81f"></div><div id="fl" style="font-size:12px;color:#1fb81f"></div></div>
-<div class="card"><h3>&gt; UPLOAD VIDEO / IMAGE</h3>
-<input type="file" id="f" accept="image/*,video/*" hidden>
-<button onclick="document.getElementById('f').click()">[ CHOOSE FILE ]</button>
-<div id="pv"></div>
-<button id="sc" style="display:none">[ SCAN ]</button></div>
-<button onclick="fetch('/camera',{method:'POST'})">[ LIVE CAMERA ]</button>
-<button onclick="fetch('/save',{method:'POST'})">[ SAVE EVIDENCE ]</button>
-</side></main>
+.scan i{font-style:normal;font-size:12px;letter-spacing:3px;opacity:.8}
+</style></head>
+<body class="bg-background text-on-surface text-body-md font-sans antialiased">
+<aside class="fixed left-0 top-0 h-screen w-64 bg-white shadow z-50 flex flex-col justify-between">
+ <div>
+  <div class="h-16 px-6 flex items-center gap-3">
+   <div class="w-9 h-9 rounded-lg bg-primary-container text-secondary-fixed flex items-center justify-center"><span class="material-symbols-outlined">shield</span></div>
+
+  </div>
+  <div class="px-4 py-2"><div class="h-px bg-surface-container"></div></div>
+  <nav id="nav" class="flex flex-col gap-1 px-4"></nav>
+ </div>
+ <div class="p-4"><div class="h-px bg-surface-container mb-2"></div>
+  <a data-g="" class="flex items-center gap-3 px-4 py-2 rounded-lg text-error hover:bg-error-container text-label-lg cursor-pointer"><span class="material-symbols-outlined text-[20px]">logout</span><span>Logout</span></a></div>
+</aside>
+
+<div class="pl-64 min-h-screen">
+<header class="fixed top-0 left-64 right-0 h-16 bg-white/90 backdrop-blur-xl shadow-sm z-40 px-6 flex items-center justify-between gap-4">
+ <div class="flex-1 max-w-xl relative flex items-center"><span class="material-symbols-outlined absolute left-3 text-outline text-[20px]">search</span>
+  <input id="q" oninput="draw()" type="search" placeholder="Search detections (person, car, plate, name)..." class="w-full h-10 pl-10 pr-4 rounded-lg bg-surface-container-low placeholder:text-outline focus:outline-none focus:ring-1 focus:ring-primary-container"></div>
+ <div class="flex items-center gap-4">
+  <div class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-secondary-fixed/40 text-on-secondary-fixed-variant text-label-md"><span id="cd" class="w-2 h-2 rounded-full bg-secondary"></span><span id="cs">Camera Online</span></div>
+  <div class="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-surface-container text-on-surface-variant text-label-md"><span class="material-symbols-outlined text-[16px] text-secondary">shield</span>AI Engine: Active</div>
+  <div class="relative p-2 text-on-surface-variant"><span class="material-symbols-outlined">notifications</span><span id="bl" class="absolute top-1 right-1 min-w-4 h-4 px-1 flex items-center justify-center rounded-full bg-error text-white text-[10px]">0</span></div>
+  <div class="h-6 w-px bg-surface-container"></div>
+  <div class="flex items-center gap-2"><div class="text-right leading-tight"><div class="text-label-lg text-on-surface">Admin</div><div class="text-body-sm text-on-surface-variant">Security Ops</div></div>
+   <div class="w-8 h-8 rounded-full bg-primary-container text-white flex items-center justify-center text-label-lg">A</div></div>
+ </div>
+</header>
+
+<main class="pt-16 px-6 pb-12"><div class="flex flex-col gap-6 pt-6">
+
+ <div class="flex flex-wrap items-center justify-between gap-4 bg-white p-6 rounded-xl shadow-sm">
+  <div class="flex flex-col gap-1">
+   <div class="flex items-center gap-3 flex-wrap"><h1 class="font-head text-headline-lg text-primary tracking-tight">Gate Operations &amp; Security Command Center</h1>
+    <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-secondary-fixed/40 text-on-secondary-fixed-variant text-label-sm"><span class="w-1.5 h-1.5 rounded-full bg-secondary animate-pulse"></span>Live &bull; <span id="clk"></span></span></div>
+   <div class="text-body-sm text-on-surface-variant flex items-center gap-1"><span class="material-symbols-outlined text-[16px] text-secondary">sensors</span><span id="hs">...</span></div>
+  </div>
+  <div class="flex items-center gap-2 flex-wrap">
+   <button onclick="fetch('/camera',{method:'POST'})" class="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-surface-container text-primary hover:bg-surface-variant text-label-lg"><span class="material-symbols-outlined text-[18px]">videocam</span>Live Camera</button>
+   <button onclick="go('reg');$('fn').focus()" class="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-surface-container text-primary hover:bg-surface-variant text-label-lg"><span class="material-symbols-outlined text-[18px]">person_add</span>Register Face</button>
+   <button onclick="save()" class="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-surface-container text-primary hover:bg-surface-variant text-label-lg"><span class="material-symbols-outlined text-[18px]">file_download</span>Save Evidence</button>
+   <button onclick="go('feed')" class="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-error text-white hover:opacity-90 text-label-lg"><span class="material-symbols-outlined text-[18px]">warning</span><span id="ab">Alerts (0)</span></button>
+  </div>
+ </div>
+
+ <div id="ban" class="hidden items-center justify-between gap-4 p-4 rounded-xl bg-error-container/40 shadow-sm">
+  <div class="flex items-center gap-4"><div class="p-2 rounded-lg bg-error text-white flex"><span class="material-symbols-outlined">farsight_digital</span></div>
+   <div><div class="flex items-center gap-2"><span class="text-label-lg text-error">UNKNOWN FACE ALERT</span><span id="bt" class="text-code-sm text-on-surface-variant"></span></div>
+    <p>A face that is not in the register was detected. Check the detection log and verify the person.</p></div></div>
+  <button onclick="ackIt()" class="px-3.5 py-1.5 rounded-lg bg-white text-on-surface hover:bg-surface-container text-label-sm shadow-sm">Acknowledge</button>
+ </div>
+
+ <div class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4" id="cards"></div>
+
+ <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+  <div class="lg:col-span-8 flex flex-col gap-4">
+
+   <section id="vid" class="scroll-mt-20 bg-white rounded-xl shadow-sm overflow-hidden">
+    <div class="px-4 py-3 flex items-center justify-between gap-3 bg-surface-container-low">
+     <div class="flex items-center gap-2"><span class="relative flex h-2.5 w-2.5"><span class="animate-ping absolute h-full w-full rounded-full bg-error opacity-75"></span><span class="relative rounded-full h-2.5 w-2.5 bg-error"></span></span><span class="font-head text-headline-sm text-primary">Live Monitoring</span></div>
+     <span id="st" class="text-code-sm text-on-surface-variant truncate">...</span>
+    </div>
+    <div class="relative h-[520px] bg-primary flex items-center justify-center">
+     <img id="v" alt="" class="max-w-full max-h-full">
+     <div class="scan" id="ov"><div class="beam"></div><div class="ring"></div><b>AI SCANNING</b><i>PERSON // FACE // VEHICLE // PLATE</i></div>
+    </div>
+   </section>
+
+   <div class="grid md:grid-cols-2 gap-4">
+    <section id="reg" class="scroll-mt-20 bg-white p-4 rounded-xl shadow-sm flex flex-col gap-3">
+     <div class="flex items-center gap-2"><span class="material-symbols-outlined text-[20px] text-primary">face</span><span class="font-head text-headline-sm text-primary">Face Registry</span></div>
+     <input id="fn" placeholder="Full name" class="h-10 px-3 rounded-lg bg-surface-container-low focus:outline-none focus:ring-1 focus:ring-primary-container">
+     <div class="flex gap-2">
+      <button onclick="reg()" class="flex-1 px-3 py-2 rounded-lg bg-secondary text-white hover:opacity-90 text-label-md">Register Face</button>
+      <button onclick="clr()" class="px-3 py-2 rounded-lg bg-surface-container text-primary hover:bg-surface-variant text-label-md">Clear All</button>
+     </div>
+     <div id="fm" class="text-body-sm text-on-surface-variant min-h-4"></div>
+     <div id="fl" class="flex flex-col gap-2 max-h-48 overflow-y-auto"></div>
+    </section>
+    <section class="bg-white p-4 rounded-xl shadow-sm flex flex-col gap-3">
+     <div class="flex items-center gap-2"><span class="material-symbols-outlined text-[20px] text-primary">upload_file</span><span class="font-head text-headline-sm text-primary">Upload Video / Image</span></div>
+     <input type="file" id="f" accept="image/*,video/*" hidden>
+     <button onclick="$('f').click()" class="px-3 py-2 rounded-lg bg-surface-container text-primary hover:bg-surface-variant text-label-md">Choose File</button>
+     <div id="pv" class="rounded-lg bg-primary overflow-hidden empty:hidden [&>*]:w-full [&>*]:max-h-40 [&>*]:object-contain"></div>
+     <button id="sc" class="hidden px-3 py-2 rounded-lg bg-primary text-white hover:bg-primary-container text-label-md">Scan</button>
+    </section>
+   </div>
+  </div>
+
+  <div class="lg:col-span-4 flex flex-col gap-4">
+   <section id="plt" class="scroll-mt-20 bg-white p-4 rounded-xl shadow-sm">
+    <div class="flex items-center gap-2 mb-3"><span class="material-symbols-outlined text-[20px] text-primary">pin</span><span class="font-head text-headline-sm text-primary">Number Plate</span></div>
+    <img id="pi" alt="" class="hidden w-full max-h-32 object-contain bg-primary rounded-lg">
+    <div id="pt" class="text-display-lg text-primary text-center mt-2 tracking-widest break-all">-- -- ----</div>
+    <div id="pm" class="text-center text-body-sm text-on-surface-variant">no plate yet</div>
+   </section>
+   <section id="feed" class="scroll-mt-20 bg-white p-4 rounded-xl shadow-sm flex flex-col">
+    <div class="flex items-center gap-2 pb-3"><span class="material-symbols-outlined text-[20px] text-secondary">dynamic_feed</span><h2 class="font-head text-headline-sm text-primary">Live Detection Feed</h2></div>
+    <div id="ev" class="flex flex-col gap-2 overflow-y-auto max-h-[640px] pr-1"></div>
+   </section>
+  </div>
+ </div>
+</div></main></div>
+<div id="toast" class="hidden fixed bottom-6 right-6 z-50 px-4 py-2 rounded-lg bg-primary text-white text-label-md shadow-lg"></div>
+
 <script>
-let last=-1,lp=-1,lm=-1;
-const $=i=>document.getElementById(i);
+const $=i=>document.getElementById(i),esc=t=>String(t).replace(/[&<>"']/g,c=>"&#"+c.charCodeAt(0)+";");
+let last=-1,lp=-1,lm=-1,evs=[],ack=-1,file=null;
+const NAV=[["grid_view","Dashboard","top"],["videocam","Live Monitoring","vid"],["history_toggle_off","Detections Log","feed"],["face","Face Registry","reg"],["directions_car","Vehicles & Plates","plt"],["warning","Alerts","feed"],["assessment","Reports",""],["linked_camera","Cameras",""],["badge","Users & Roles",""],["tune","Settings",""]];
+const CARDS=[["Persons","groups","n1"],["Vehicles","directions_car","n2"],["Plates Read","pin","n3"],["Known Faces","verified_user","n4"],["Unknown Faces","help_center","n5"],["Active Alerts","crisis_alert","n6"]];
+$("nav").innerHTML=NAV.map(([i,t,g],k)=>`<a data-g="${g}" class="flex items-center justify-between px-4 py-2 rounded-lg text-label-lg cursor-pointer hover:opacity-80 ${k?"text-on-surface-variant":"bg-primary-container text-on-primary"}"><span class="flex items-center gap-3"><span class="material-symbols-outlined text-[20px]">${i}</span>${t}</span>${t==="Alerts"?'<span id="bd" class="px-1.5 rounded-full bg-error-container text-on-error-container text-label-sm">0</span>':""}</a>`).join("");
+$("cards").innerHTML=CARDS.map(([t,i,n],k)=>`<div class="p-4 rounded-xl bg-white shadow-sm"><div class="flex items-center justify-between"><span class="text-label-sm text-on-surface-variant uppercase">${t}</span><span class="p-1.5 rounded-lg ${k>4?"bg-error-container text-on-error-container":"bg-surface-container text-primary"} flex"><span class="material-symbols-outlined text-[18px]">${i}</span></span></div><div id="${n}" class="mt-3 text-display-lg ${k>4?"text-error":"text-primary"}">0</div></div>`).join("");
+document.addEventListener("click",e=>{const a=e.target.closest("a[data-g]");if(!a)return;
+ if(a.dataset.g)for(const x of $("nav").children){const on=x===a;x.classList.toggle("bg-primary-container",on);x.classList.toggle("text-on-primary",on);x.classList.toggle("text-on-surface-variant",!on);}
+ go(a.dataset.g);});
 setInterval(()=>$("clk").textContent=new Date().toLocaleTimeString(),500);
+function toast(t){const e=$("toast");e.textContent=t;e.classList.remove("hidden");setTimeout(()=>e.classList.add("hidden"),2000);}
+function go(id){if(id==="top")scrollTo({top:0,behavior:"smooth"});else if(id)$(id).scrollIntoView({behavior:"smooth",block:"start"});else toast("Not available in this version");}
+function ackIt(){ack=+$("n6").textContent;$("ban").classList.add("hidden");$("ban").classList.remove("flex");}
+async function save(){await fetch("/save",{method:"POST"});toast("Evidence saved");}
+function draw(){const q=$("q").value.trim().toLowerCase();
+ const l=evs.filter(e=>!q||((e.text||e.label)+" "+e.kind).toLowerCase().includes(q));
+ $("ev").innerHTML=l.length?l.map(e=>{const u=e.text==="UNKNOWN";
+  return `<div class="flex gap-3 p-2 rounded-lg bg-surface-container-low ${u?"border-l-4 border-amber-500":e.kind==="plate"?"border-l-4 border-secondary":""}"><img src="/img/${e.id}" alt="" class="w-16 h-12 rounded-lg object-cover bg-black shrink-0"><div class="min-w-0 flex-1"><div class="flex justify-between gap-2"><b class="truncate text-label-lg text-primary">${esc((e.text||e.label).toUpperCase())}</b><span class="text-code-sm text-on-surface-variant">${e.time}</span></div><div class="text-body-sm text-on-surface-variant">${e.kind} &middot; ${e.conf}</div></div></div>`;}).join(""):'<div class="text-body-sm text-outline">no detections</div>';}
 async function tick(){
  try{
-  const s=await (await fetch("/api/state")).json();
-    $("st").textContent=s.status.toUpperCase();
-    $("fl").innerHTML=s.faces.length?s.faces.map(n=>`<div>${n} <button data-n="${n}" onclick="del(this.dataset.n)">[ DELETE ]</button></div>`).join(""):"registered: none";
+  const s=await (await fetch("/api/state")).json(),c=s.cnt||{},a=c.unknown||0,off=/disconnected/.test(s.status);
+  $("st").textContent=$("hs").textContent=s.status.toUpperCase();
+  $("cs").textContent=off?"Camera Offline":"Camera Online";$("cd").className="w-2 h-2 rounded-full "+(off?"bg-error":"bg-secondary");
+  for(const [k,i] of [["person","n1"],["vehicle","n2"],["plate","n3"],["known","n4"],["unknown","n5"]])$(i).textContent=c[k]||0;
+  $("n6").textContent=$("bd").textContent=$("bl").textContent=a;$("bd").style.display=a?"":"none";$("ab").textContent="Alerts ("+a+")";
+  const u=s.events.find(e=>e.text==="UNKNOWN"),show=a>0&&a!==ack;
+  $("ban").classList.toggle("hidden",!show);$("ban").classList.toggle("flex",show);$("bt").textContent=u?"Last seen "+u.time:"";
+  $("fl").innerHTML=s.faces.length?s.faces.map(n=>`<div class="flex items-center justify-between p-2 rounded-lg bg-surface-container-low"><span class="text-label-lg text-primary truncate">${esc(n)}</span><button data-n="${esc(n)}" onclick="del(this.dataset.n)" class="px-2 py-0.5 rounded bg-error-container text-on-error-container text-label-sm">Delete</button></div>`).join(""):'<div class="text-body-sm text-outline">registered: none</div>';
   $("ov").style.display=s.scan?"flex":"none";
   if(s.msg[0]!==lm){lm=s.msg[0];$("fm").textContent=s.msg[1];}
   if(s.plate&&s.plate.id!==lp){lp=s.plate.id;
-   $("pi").src="/img/plate?"+lp;$("pi").style.display="block";
+   $("pi").src="/img/plate?"+lp;$("pi").classList.remove("hidden");
    $("pt").textContent=s.plate.text||"UNREAD";$("pm").textContent=s.plate.time+" // conf "+s.plate.conf;}
-  if(!s.plate&&lp!==-1){lp=-1;$("pi").style.display="none";$("pt").textContent="-- -- ----";$("pm").textContent="no plate yet";}
+  if(!s.plate&&lp!==-1){lp=-1;$("pi").classList.add("hidden");$("pt").textContent="-- -- ----";$("pm").textContent="no plate yet";}
   const top=s.events.length?s.events[0].id:-1;
-  if(top!==last){last=top;
-   $("ev").innerHTML=s.events.map(e=>`<div class="ev ${e.kind}"><img src="/img/${e.id}"><div><b>${(e.text||e.label).toUpperCase()}</b><span>${e.kind} // ${e.conf}<br>${e.time}</span></div></div>`).join("");}
+  if(top!==last){last=top;evs=s.events;draw();}
  }catch(e){}
 }
 async function del(n){if(!confirm("Delete "+n+"?"))return;
  $("fm").textContent=await (await fetch("/faces/delete?name="+encodeURIComponent(n),{method:"POST"})).text();}
+async function clr(){if(confirm("Clear all registered faces?"))fetch("/faces/clear",{method:"POST"});}
 async function reg(){const n=$("fn").value.trim();
  if(!n){$("fm").textContent="type a name first";return;}
  $("fm").textContent=await (await fetch("/faces/register?name="+encodeURIComponent(n),{method:"POST"})).text();}
-let file=null;
 $("f").onchange=e=>{file=e.target.files[0];if(!file)return;
  const u=URL.createObjectURL(file);
- $("pv").innerHTML=/(mp4|avi|mov|mkv)$/i.test(file.name)?`<video src="${u}" muted controls></video>`:`<img src="${u}">`;
- $("sc").style.display="block";};
+ $("pv").innerHTML=/(mp4|avi|mov|mkv)$/i.test(file.name)?`<video src="${u}" muted controls></video>`:`<img src="${u}" alt="">`;
+ $("sc").classList.remove("hidden");};
 $("sc").onclick=async()=>{if(!file)return;
  $("st").textContent="SCANNING "+file.name+"...";
  try{const r=await fetch("/upload?name="+encodeURIComponent(file.name),{method:"POST",body:file});
@@ -571,6 +215,7 @@ class State:
         self.events, self.imgs, self.plate = [], {}, None
         self.nid, self.save = 0, False
         self.src, self.cam, self.label = None, "", "CAMERA"
+        self.cnt = {}
 
     def add(self, d, img):
         if img.size == 0:
@@ -579,7 +224,11 @@ class State:
         if not ok:
             return
         text = d.extra.get("text") or ""
+        k = d.kind
+        if k == "face":
+            k = "known" if d.extra.get("known") else "unknown" if text == "UNKNOWN" else "face"
         with self.lock:
+            self.cnt[k] = self.cnt.get(k, 0) + 1
             self.nid += 1
             ev = dict(id=self.nid, kind=d.kind, label=d.label, text=text,
                       conf=f"{d.confidence:.0%}", time=time.strftime("%H:%M:%S"))
@@ -621,13 +270,18 @@ class H(BaseHTTPRequestHandler):
             self.send(PAGE.encode(), "text/html; charset=utf-8")
         elif p == "/api/state":
             with S.lock:
-                                body = json.dumps(dict(status=S.status, plate=S.plate, events=S.events, scan=S.scan, msg=S.msg, faces=list(dict.fromkeys(list(G.names)))))
+                body = json.dumps(dict(status=S.status, plate=S.plate, events=S.events, scan=S.scan, msg=S.msg,
+                                       cnt=S.cnt, faces=list(dict.fromkeys(list(G.names)))))
             self.send(body.encode(), "application/json")
         elif p.startswith("/img/"):
             k = p[5:]
             with S.lock:
                 b = S.imgs.get(k if k == "plate" else int(k) if k.isdigit() else -1)
             self.send(b or b"", "image/jpeg", 200 if b else 404)
+        elif p.startswith("/static/"):
+            f = Path(__file__).resolve().parents[1] / "static" / Path(p).name
+            b = f.read_bytes() if f.is_file() else None
+            self.send(b or b"", "font/woff2" if f.suffix == ".woff2" else "text/javascript", 200 if b else 404)
         elif p == "/frame.jpg":
             b = S.jpg
             self.send(b or b"", "image/jpeg", 200 if b else 404)
@@ -652,7 +306,7 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/save":
             S.save = True
         elif u.path == "/faces/clear":
-                        G.clear()
+            G.clear()
         elif u.path == "/faces/delete":
             name = re.sub(r"[^\w\- ]", "_", parse_qs(u.query).get("name", [""])[0].strip())[:40]
             return self.send(f"deleted {G.remove(name)} saved angle(s) of {name}".encode(), "text/plain")
@@ -714,6 +368,10 @@ class Reader(threading.Thread):
     def run(self):
         while not self.stop:
             url = self.url
+            if url is None:  # no camera: wait for an uploaded file
+                self.ok = False
+                time.sleep(0.2)
+                continue
             local = self.sync = Path(str(url)).is_file()
             if local and Path(str(url)).suffix.lower() in IMG:
                 with self.lock:
@@ -723,7 +381,12 @@ class Reader(threading.Thread):
                 while not self.stop and self.url == url:
                     time.sleep(0.1)
                 continue
-            cap = cv2.VideoCapture(url)
+            if isinstance(url, str) and not local:
+                tmo = int(getattr(settings, "camera_timeout_ms", 5000))
+                cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG,
+                                       [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, tmo, cv2.CAP_PROP_READ_TIMEOUT_MSEC, tmo])
+            else:
+                cap = cv2.VideoCapture(url)
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             if not cap.isOpened():
                 self.ok = False
@@ -780,14 +443,16 @@ class Detector(threading.Thread):
             t = time.time()
             still = self.reader.sync and Path(str(self.reader.url)).suffix.lower() in IMG
             try:
-                                dets = [] if S.enroll and not still else self.pipe.analyse(f, tracking=not still)
+                dets = [] if S.enroll and not still else self.pipe.analyse(f, tracking=not still)
             except Exception:
                 import traceback; traceback.print_exc()
                 dets = []
             for p in dets:
                 if p.kind == "plate" and p.extra.get("plate_text"):
                     p.extra["text"] = p.extra["plate_text"]  # text is shown only once the plate is confirmed
-            fs = self.faces.faces(f)
+            # ignore weak face hits (e.g. animals); threshold comes from settings.face_min_score
+            fmin = float(getattr(settings, "face_min_score", 0.6))
+            fs = [x for x in self.faces.faces(f) if x.score >= fmin]
             S.last, S.still = (f, fs), still
             en = S.enroll
             if en and not still:
@@ -806,14 +471,15 @@ class Detector(threading.Thread):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--url", default=settings.camera_url.rstrip("/") + "/video",
+    ap.add_argument("--url", default=settings.camera_url if settings.camera_url.startswith("rtsp") else settings.camera_url.rstrip("/") + "/video",
                     help="phone URL, .../video stream, RTSP, or 0 for laptop webcam")
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--no-camera", action="store_true", help="start without a camera (upload testing only)")
     a = ap.parse_args()
 
     torch.set_num_threads(max(1, (os.cpu_count() or 4) - 2))
-    reader = Reader(a.url)
-    S.cam = reader.url
+    reader = Reader(None if a.no_camera else a.url)
+    S.cam = int(a.url) if str(a.url).isdigit() else a.url  # "Live Camera" button still works later
     reader.start()
     detector = Detector(reader)
     detector.start()
@@ -835,6 +501,7 @@ def main():
                     S.events.clear()
                     S.imgs.clear()
                     S.plate = None
+                    S.cnt = {}
                 with reader.lock:
                     reader.frame = None
                 detector.out = ([], None, 0)
@@ -844,6 +511,12 @@ def main():
                 S.enroll = None
             frame = reader.get()
             if frame is None:
+                if reader.url is None:
+                    S.status = "camera disconnected - upload a file to scan"
+                elif not reader.ok:
+                    S.status = "camera disconnected - reconnecting"
+                else:
+                    S.status = "waiting for first frame"
                 time.sleep(0.03)
                 continue
             if reader.sync and reader.seen < reader.seq:  # uploaded file: show a frame only with its own boxes
@@ -885,10 +558,10 @@ def main():
             elif frame.mean() < 15:
                 st = "image too dark / camera covered"
             else:
-                st = f"{S.label} | AI: {detector.ms} ms/frame | detections: {len(dets)}"
+                st = f"{S.label} | AI: {detector.ms} ms/frame | {detector.pipe.timings} | detections: {len(dets)}"
 
             if w > 1280:
-             view = cv2.resize(view, (1280, int(h * 1280 / w)))
+                view = cv2.resize(view, (1280, int(h * 1280 / w)))
             ok, buf = cv2.imencode(".jpg", view, [cv2.IMWRITE_JPEG_QUALITY, 92])
             if ok:
                 S.jpg = buf.tobytes()

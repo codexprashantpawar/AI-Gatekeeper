@@ -1,0 +1,350 @@
+import base64
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+
+os.environ["DB_URL"] = "sqlite://"
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from api.settings import cfg
+
+cfg.ingest_key, cfg.secret, cfg.cooldown = "k", "s" * 32, 30
+
+from api import check_db, import_gallery
+from api.db import Base, Session, engine, odbc_string
+from api.main import app
+from api.models import Camera, User
+from api.rules import face_verdict, norm_plate, vehicle_verdict
+from api.security import hash_pw
+
+KEY = {"X-Ingest-Key": "k"}
+PW = "password123"
+
+
+@pytest.fixture()
+def c():
+    Base.metadata.drop_all(engine)
+    Base.metadata.create_all(engine)
+    cfg.ingest_key, cfg.cooldown = "k", 30
+    with Session() as db:
+        for e, r in (("admin@x.com", "Admin"), ("op@x.com", "Operator"), ("view@x.com", "Viewer")):
+            db.add(User(email=e, full_name=r, password_hash=hash_pw(PW), role=r))
+        db.add(Camera(name="Gate", source_url="rtsp://user:secret@cam/1"))
+        db.add(Camera(name="Back", source_url="0"))
+        db.commit()
+    with TestClient(app) as cl:
+        yield cl
+
+
+def auth(c, who):
+    r = c.post("/api/auth/token", data={"username": f"{who}@x.com", "password": PW})
+    assert r.status_code == 200, r.text
+    return {"Authorization": "Bearer " + r.json()["access_token"]}
+
+
+def vec(n=1, seed=0):
+    return base64.b64encode(np.random.default_rng(seed).normal(size=(n, 512)).astype(np.float32).tobytes()).decode()
+
+
+def person(c, name="Ravi", access="Allowed", consent=True, who="op"):
+    r = c.post("/api/persons", json={"full_name": name, "access": access, "consent": consent}, headers=auth(c, who))
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+def face(c, **kw):
+    body = dict(camera_id=1, kind="Face", confidence=0.9, similarity=0.0) | kw
+    return c.post("/api/ingest/face", json=body, headers=KEY)
+
+
+def veh(c, **kw):
+    body = dict(camera_id=1, vtype="car", confidence=0.9) | kw
+    return c.post("/api/ingest/vehicle", json=body, headers=KEY)
+
+
+# ---------- auth and roles
+def test_login_and_me(c):
+    assert c.post("/api/auth/token", data={"username": "admin@x.com", "password": "wrong"}).status_code == 401
+    assert c.post("/api/auth/token", data={"username": "nobody@x.com", "password": PW}).status_code == 401
+    h = auth(c, "admin")
+    assert c.get("/api/auth/me", headers=h).json()["role"] == "Admin"
+    assert c.get("/api/auth/me").status_code == 401
+    assert c.get("/api/auth/me", headers={"Authorization": "Bearer junk"}).status_code == 401
+    with Session() as db:
+        db.query(User).filter_by(email="view@x.com").one().is_active = False
+        db.commit()
+    assert c.post("/api/auth/token", data={"username": "view@x.com", "password": PW}).status_code == 401
+
+
+def test_deactivated_user_token_stops_working(c):
+    h = auth(c, "view")
+    with Session() as db:
+        db.query(User).filter_by(email="view@x.com").one().is_active = False
+        db.commit()
+    assert c.get("/api/auth/me", headers=h).status_code == 401
+
+
+def test_roles_enforced(c):
+    body = {"full_name": "A", "consent": True}
+    assert c.post("/api/persons", json=body, headers=auth(c, "view")).status_code == 403
+    assert c.post("/api/persons", json=body, headers=auth(c, "op")).status_code == 201
+    user = {"email": "n@x.com", "full_name": "N", "password": PW, "role": "Viewer"}
+    assert c.post("/api/users", json=user, headers=auth(c, "op")).status_code == 403
+    assert c.post("/api/users", json=user, headers=auth(c, "admin")).status_code == 201
+    assert c.post("/api/users", json=user, headers=auth(c, "admin")).status_code == 409
+    assert c.post("/api/users", json=user | {"email": "bad", "password": "short"}, headers=auth(c, "admin")).status_code == 422
+    assert c.get("/api/users", headers=auth(c, "view")).status_code == 403
+
+
+def test_admin_cannot_lock_self_out(c):
+    h = auth(c, "admin")
+    me = c.get("/api/auth/me", headers=h).json()["id"]
+    assert c.patch(f"/api/users/{me}", json={"is_active": False}, headers=h).status_code == 400
+    assert c.patch(f"/api/users/{me}", json={"role": "Viewer"}, headers=h).status_code == 400
+    assert c.patch(f"/api/users/{me}", json={"full_name": "Boss"}, headers=h).status_code == 200
+
+
+def test_cameras_hide_address_from_non_admin(c):
+    assert c.get("/api/cameras", headers=auth(c, "admin")).json()[0]["source_url"].startswith("rtsp://")
+    assert all(x["source_url"] is None for x in c.get("/api/cameras", headers=auth(c, "view")).json())
+    assert c.post("/api/cameras", json={"name": "Gate", "source_url": "x"}, headers=auth(c, "admin")).status_code == 409
+    assert c.post("/api/cameras", json={"name": "New", "source_url": "x"}, headers=auth(c, "op")).status_code == 403
+
+
+# ---------- registered people
+def test_face_data_needs_consent_and_valid_vectors(c):
+    pid = person(c, consent=False)
+    h = auth(c, "op")
+    put = lambda **kw: c.put(f"/api/persons/{pid}/faces", json=dict(model="m", count=2, vectors_b64=vec(2)) | kw, headers=h)
+    assert put().status_code == 409
+    assert c.patch(f"/api/persons/{pid}", json={"consent": True}, headers=h).json()["consent_at"].endswith("Z")
+    assert c.patch(f"/api/persons/{pid}", json={"consent": False}, headers=h).status_code == 400
+    assert put().json()["face_count"] == 2
+    assert put(count=3).status_code == 422
+    assert put(vectors_b64="!!!").status_code == 422
+    assert put(count=11, vectors_b64=vec(11)).status_code == 422
+    nan = base64.b64encode(np.full((1, 512), np.nan, np.float32).tobytes()).decode()
+    assert put(count=1, vectors_b64=nan).status_code == 422
+    assert "face_vectors" not in c.get(f"/api/persons/{pid}", headers=h).json()
+
+
+def test_gallery_needs_key_and_returns_vectors(c):
+    pid = person(c)
+    h = auth(c, "op")
+    raw = vec(3, seed=5)
+    c.put(f"/api/persons/{pid}/faces", json=dict(model="m", count=3, vectors_b64=raw), headers=h)
+    person(c, "NoFace")
+    assert c.get("/api/faces/gallery").status_code == 401
+    assert c.get("/api/faces/gallery", headers={"X-Ingest-Key": "bad"}).status_code == 401
+    g = c.get("/api/faces/gallery", headers=KEY).json()
+    assert len(g) == 1 and g[0]["person_id"] == pid and g[0]["count"] == 3 and g[0]["vectors_b64"] == raw
+    cfg.ingest_key = None
+    assert c.get("/api/faces/gallery", headers=KEY).status_code == 503
+
+
+def test_forget_erases_person(c):
+    pid = person(c, "Secret Name")
+    c.put(f"/api/persons/{pid}/faces", json=dict(model="m", count=1, vectors_b64=vec()), headers=auth(c, "op"))
+    assert c.post(f"/api/persons/{pid}/forget", headers=auth(c, "op")).status_code == 403
+    assert c.post(f"/api/persons/{pid}/forget", headers=auth(c, "admin")).status_code == 204
+    assert c.get(f"/api/persons/{pid}", headers=auth(c, "admin")).status_code == 404
+    assert c.get("/api/faces/gallery", headers=KEY).json() == []
+    with Session() as db:
+        from api.models import Audit, Person
+        p = db.get(Person, pid)
+        assert p.full_name == "Deleted person" and p.face_vectors is None and not p.is_active
+        assert db.query(Audit).filter_by(action="ForgetPerson").count() == 1
+
+
+# ---------- registered vehicles
+def test_vehicle_plates_normalised_and_unique(c):
+    h = auth(c, "op")
+    r = c.post("/api/vehicles", json={"plate": "mh 12-ab 1234", "vtype": "car"}, headers=h)
+    assert r.status_code == 201 and r.json()["plate"] == "MH12AB1234"
+    assert c.post("/api/vehicles", json={"plate": "MH12AB1234"}, headers=h).status_code == 409
+    other = c.post("/api/vehicles", json={"plate": "KA01XY0001"}, headers=h).json()["id"]
+    assert c.patch(f"/api/vehicles/{other}", json={"plate": "mh12ab1234"}, headers=h).status_code == 409
+    assert c.delete(f"/api/vehicles/{r.json()['id']}", headers=h).status_code == 204
+    assert c.post("/api/vehicles", json={"plate": "MH12AB1234"}, headers=h).status_code == 201
+    assert len(c.get("/api/vehicles", headers=h).json()) == 2
+    assert c.post("/api/vehicles", json={"plate": "MH12AB1234"}, headers=auth(c, "view")).status_code == 403
+
+
+# ---------- ingest rules
+def test_face_rules(c):
+    ok, bad = person(c, "Ravi"), person(c, "Banned", "Blocked")
+    r = face(c, person_id=ok, similarity=0.7).json()
+    assert r["status"] == "Authorized" and r["alert_id"] is None
+    r = face(c, person_id=bad, similarity=0.8).json()
+    assert r["status"] == "Unauthorized" and r["alert_id"]
+    r = face(c, similarity=0.1).json()
+    assert r["status"] == "Unauthorized" and r["alert_id"]
+    types = {a["type"] for a in c.get("/api/alerts", headers=auth(c, "view")).json()["items"]}
+    assert types == {"BlockedPerson", "UnauthorizedPerson"}
+    assert face(c, person_id=999).status_code == 404
+    assert face(c, camera_id=99).status_code == 404
+    assert face(c, confidence=1.5).status_code == 422
+
+
+def test_animal_rules(c):
+    assert face(c, kind="Animal", animal_type=None, similarity=None).status_code == 422
+    r = face(c, kind="Animal", animal_type="dog", similarity=None, person_id=None).json()
+    assert r["status"] == "Unauthorized" and r["alert_id"]
+    a = c.get("/api/alerts", headers=auth(c, "view")).json()["items"][0]
+    assert a["type"] == "Animal"
+
+
+def test_ingest_needs_key(c):
+    body = dict(camera_id=1, kind="Face", confidence=0.5)
+    assert c.post("/api/ingest/face", json=body).status_code == 401
+    assert c.post("/api/ingest/face", json=body, headers={"X-Ingest-Key": "nope"}).status_code == 401
+    assert c.post("/api/ingest/face", json=body, headers=auth(c, "admin")).status_code == 401
+    cfg.ingest_key = None
+    assert c.post("/api/ingest/face", json=body, headers=KEY).status_code == 503
+
+
+def test_vehicle_rules(c):
+    h = auth(c, "op")
+    c.post("/api/vehicles", json={"plate": "MH12AB1234", "access": "Allowed"}, headers=h)
+    c.post("/api/vehicles", json={"plate": "KA01XY0001", "access": "Blocked"}, headers=h)
+    r = veh(c, plate="mh12 ab-1234 ").json()
+    assert r["status"] == "Authorized" and r["alert_id"] is None
+    r = veh(c, plate="KA01XY0001").json()
+    assert r["status"] == "Unauthorized" and r["alert_id"]
+    r = veh(c, plate="DL09ZZ9999").json()
+    assert r["status"] == "Unauthorized" and r["alert_id"]
+    r = veh(c).json()
+    assert r["status"] == "Unauthorized" and r["alert_id"] is None
+    types = sorted(a["type"] for a in c.get("/api/alerts", headers=h).json()["items"])
+    assert types == ["BlockedVehicle", "UnauthorizedVehicle"]
+    lst = c.get("/api/detections/vehicles", headers=h).json()
+    assert lst["total"] == 4 and lst["items"][-1]["plate"] == "MH12AB1234"
+
+
+def test_alert_cooldown(c):
+    assert face(c).json()["alert_id"]
+    assert face(c).json()["alert_id"] is None
+    assert face(c, camera_id=2).json()["alert_id"]
+    assert face(c, kind="Animal", animal_type="dog", similarity=None).json()["alert_id"]
+    assert face(c, kind="Animal", animal_type="dog", similarity=None).json()["alert_id"] is None
+    assert face(c, kind="Animal", animal_type="cow", similarity=None).json()["alert_id"]
+    assert veh(c, plate="DL09ZZ9999").json()["alert_id"]
+    assert veh(c, plate="DL09ZZ9999").json()["alert_id"] is None
+    assert veh(c, plate="DL09ZZ0000").json()["alert_id"]
+    cfg.cooldown = 0
+    assert face(c).json()["alert_id"]
+    assert c.get("/api/detections/faces?camera_id=1&status=Unauthorized", headers=auth(c, "view")).json()["total"] >= 5
+
+
+# ---------- alerts workflow
+def test_alert_workflow(c):
+    aid = face(c).json()["alert_id"]
+    assert c.get("/api/alerts/counts", headers=auth(c, "view")).json() == {"New": 1, "Acknowledged": 0, "Resolved": 0}
+    assert c.post(f"/api/alerts/{aid}/ack", headers=auth(c, "view")).status_code == 403
+    r = c.post(f"/api/alerts/{aid}/ack", headers=auth(c, "op")).json()
+    assert r["status"] == "Acknowledged" and r["acked_by"] and r["acked_at"].endswith("Z")
+    assert c.post(f"/api/alerts/{aid}/ack", headers=auth(c, "op")).status_code == 409
+    assert c.post(f"/api/alerts/{aid}/resolve", headers=auth(c, "admin")).json()["status"] == "Resolved"
+    assert c.post(f"/api/alerts/{aid}/resolve", headers=auth(c, "admin")).status_code == 409
+    assert c.post("/api/alerts/999/ack", headers=auth(c, "op")).status_code == 404
+    assert c.get("/api/alerts/counts", headers=auth(c, "view")).json()["Resolved"] == 1
+
+
+def test_detection_lists_filter_and_page(c):
+    pid = person(c, "Ravi")
+    for i in range(5):
+        face(c, person_id=pid, similarity=0.5 + i / 20, detected_at=f"2026-01-0{i + 1}T10:00:00Z")
+    h = auth(c, "view")
+    r = c.get("/api/detections/faces?limit=2&offset=1", headers=h).json()
+    assert r["total"] == 5 and len(r["items"]) == 2
+    assert r["items"][0]["at"] == "2026-01-04T10:00:00Z" and r["items"][0]["person_name"] == "Ravi"
+    r = c.get("/api/detections/faces?frm=2026-01-02T00:00:00Z&to=2026-01-04T00:00:00Z", headers=h).json()
+    assert r["total"] == 2
+    assert c.get("/api/detections/faces?person_id=999", headers=h).json()["total"] == 0
+    assert c.get("/api/detections/faces?limit=0", headers=h).status_code == 422
+    assert c.get("/api/detections/faces").status_code == 401
+
+
+# ---------- reports
+def test_daily_report_respects_time_zone(c):
+    pid = person(c, "Ravi")
+    face(c, person_id=pid, detected_at="2026-01-01T23:30:00Z")
+    face(c, detected_at="2026-01-02T10:00:00Z")
+    face(c, camera_id=2, kind="Animal", animal_type="dog", similarity=None, detected_at="2026-01-02T11:00:00Z")
+    veh(c, plate="DL09ZZ9999", detected_at="2026-01-02T12:00:00Z")
+    h = auth(c, "view")
+    utc = c.get("/api/reports/daily?date=2026-01-02&tz=0", headers=h).json()
+    t = utc["totals"]
+    assert (t["authorized_faces"], t["unauthorized_faces"], t["animals"], t["unauthorized_vehicles"], t["alerts"]) == (0, 1, 1, 1, 3)
+    assert [x["camera"] for x in utc["cameras"]] == ["Gate", "Back"] and utc["cameras"][1]["animals"] == 1
+    ist = c.get("/api/reports/daily?date=2026-01-02&tz=330", headers=h).json()["totals"]
+    assert ist["authorized_faces"] == 1
+    rng = c.get("/api/reports/range?end=2026-01-02&days=2&tz=0", headers=h).json()
+    assert [x["date"] for x in rng] == ["2026-01-01", "2026-01-02"] and rng[0]["authorized_faces"] == 1
+    assert c.get("/api/reports/range?end=2026-01-02&days=99", headers=h).status_code == 422
+
+
+def test_dashboard(c):
+    person(c)
+    face(c)
+    d = c.get("/api/dashboard?tz=0", headers=auth(c, "view")).json()
+    assert d["new_alerts"] == 1 and d["registered_persons"] == 1 and d["today"]["unauthorized_faces"] == 1
+    assert d["cameras_total"] == 2 and d["cameras_online"] == 1
+
+
+# ---------- tools
+def test_import_gallery(c, tmp_path, monkeypatch, capsys):
+    rng = np.random.default_rng(1)
+    names = ["Ravi"] * 12 + ["Sita"] * 2 + ["Bad"]
+    embs = rng.normal(size=(15, 512)).astype(np.float32)
+    embs[-1] = np.nan
+    np.savez(tmp_path / "gallery.npz", names=np.array(names), embs=embs)
+    (tmp_path / "Ravi_3.jpg").write_bytes(b"x")
+    (tmp_path / "Ravi_x_4.jpg").write_bytes(b"x")
+    monkeypatch.setattr(sys, "argv", ["x", str(tmp_path / "gallery.npz")])
+    import_gallery.main()
+    out = capsys.readouterr().out
+    assert "imported 2 person(s)" in out
+    ps = {p["full_name"]: p for p in c.get("/api/persons", headers=auth(c, "view")).json()}
+    assert set(ps) == {"Ravi", "Sita"} and ps["Ravi"]["face_count"] == 10 and ps["Sita"]["face_count"] == 2
+    assert ps["Ravi"]["photo_path"].endswith("Ravi_3.jpg") and ps["Sita"]["photo_path"] is None
+    assert ps["Ravi"]["consent_at"] is None
+    g = c.get("/api/faces/gallery", headers=KEY).json()
+    assert {x["name"]: len(base64.b64decode(x["vectors_b64"])) for x in g} == {"Ravi": 10 * 2048, "Sita": 2 * 2048}
+    import_gallery.main()
+    assert "imported 0 person(s), skipped 2" in capsys.readouterr().out
+
+
+def test_check_db_detects_missing_table(c):
+    with pytest.raises(SystemExit) as e:
+        check_db.main()
+    assert e.value.code == 0
+    Base.metadata.tables["Alerts"].drop(engine)
+    with pytest.raises(SystemExit) as e:
+        check_db.main()
+    assert e.value.code == 1
+
+
+def test_odbc_string():
+    class C:
+        db_driver, db_server, db_name, db_user, db_pass = "ODBC Driver 17 for SQL Server", r"(localdb)\MSSQLLocalDB", "GateAI", None, None
+    s = odbc_string(C)
+    assert s.startswith("DRIVER={ODBC Driver 17 for SQL Server};SERVER=(localdb)\\MSSQLLocalDB;DATABASE=GateAI")
+    assert "Trusted_Connection=yes" in s and "UID=" not in s
+    C.db_user, C.db_pass = "sa", "pw"
+    assert "UID=sa;PWD=pw" in odbc_string(C) and "Trusted_Connection" not in odbc_string(C)
+
+
+def test_rules_and_health(c):
+    assert norm_plate(" mh-12 ab/1234 ") == "MH12AB1234" and norm_plate("---") is None and norm_plate(None) is None
+
+    class P:
+        is_active, access, full_name = True, "Allowed", "A"
+    assert face_verdict("Face", P())[0] == "Authorized"
+    P.access = "Blocked"
+    assert face_verdict("Face", P())[1] == "BlockedPerson"
+    assert face_verdict("Face", None)[1] == "UnauthorizedPerson"
+    assert vehicle_verdict("X1", None)[1] == "UnauthorizedVehicle" and vehicle_verdict(None, None)[1] is None
+    assert c.get("/api/health").json() == {"status": "ok"}

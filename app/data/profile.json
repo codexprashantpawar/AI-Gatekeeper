@@ -38,10 +38,13 @@
     "repo": "public-data/insightface",
     "det_file": "models/buffalo_l/det_10g.onnx",
     "rec_file": "models/buffalo_l/w600k_r50.onnx",
-    "det_size": 640,
+    "det_size": 960,
     "det_conf": 0.5,
     "nms_iou": 0.4,
-    "min_face_px": 40,
+    "min_face_px": 24,
+    "min_recog_px": 48,
+    "min_score": 0.5,
+    "max_person_crops": 3,
     "match_threshold": 0.4,
         "gallery_dir": "faces",
     "margin": 0.05,
@@ -56,6 +59,14 @@
     }
   },
 
+  "storage": {
+    "known_face_s": 600,
+    "unknown_face_s": 1800,
+    "unknown_sim": 0.45,
+    "plate_s": 600,
+    "animal_s": 300,
+    "store_plateless_vehicles": false
+  },
   "tracking": {
     "iou": 0.3,
     "min_hits": 3,
@@ -67,7 +78,7 @@
 
   "plate": {
     "require_vehicle": true,
-    "search_in_crops": false,
+    "search_in_crops": true,
     "crop_imgsz": 640,
     "min_vehicle_px": 80,
     "vehicle_pad": 0.05,

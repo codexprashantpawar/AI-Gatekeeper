@@ -19,13 +19,12 @@ def main():
         if img is None:
             print(f"{p.name}: unreadable")
             continue
-        res = pipe.process(img, use_cooldown=False)
-        if res is None:
-            print(f"{p.name}: nothing detected")
-        else:
-            print(f"{p.name}: {res['event_id']} -> {res['folder']}")
-            for d in res["detections"]:
-                print(f"      {d['kind']:7} {d['class']:12} conf={d['confidence']}")
+        dets = pipe.analyse(img, tracking=False)
+        print(f"{p.name}: {len(dets)} detections, {pipe.timings}")
+        for d in dets:
+            w, x = int(d.bbox[2] - d.bbox[0]), d.extra
+            tail = f" text={x.get('plate_text') or x.get('plate_candidate')} raw={x.get('plate_raw')} status={x.get('plate_status')}" if d.kind == "plate" else ""
+            print(f"      {d.kind:7} {d.label:12} conf={d.confidence:.2f} w={w}px{tail}")
 
 
 if __name__ == "__main__":

@@ -37,8 +37,9 @@ class Pipeline:
         floor = min([self.det_cfg["default_conf"], *self.det_cfg["class_conf"].values()])
 
         if objects is None:
-            from app.detectors.hf_objects import HFObjectDetector
-            objects = HFObjectDetector(self.cfg.hf_object_model, floor, fp16=self.cfg.hf_fp16)
+            from app.detectors.hf_objects import HFObjectDetector, YoloObjectDetector
+            m = self.cfg.hf_object_model
+            objects = YoloObjectDetector(m, floor) if m.endswith(".pt") else HFObjectDetector(m, floor, fp16=self.cfg.hf_fp16)
         if plates is None:
             from app.detectors.plate import PlateDetector
             plates = PlateDetector(self.cfg.plate_weights, self.cfg.conf_plate)
@@ -57,9 +58,10 @@ class Pipeline:
         self.timings = {}
         self._frame_no = 0
         self._last_event = {}
+        self.reset()
 
-    # ------------------------------------------------------------------
     def reset(self):
+        """Forget tracks, plate votes and cooldowns (call when the source changes)."""
         self.tracker.reset()
         self.voters.clear()
         self._last_event.clear()

@@ -1,5 +1,6 @@
 """Vehicle + animal + person detection with a Hugging Face pretrained model
-(default: PekingU/rtdetr_r50vd, COCO classes, Apache-2.0).
+(default: PekingU/rtdetr_r50vd, COCO classes, Apache-2.0), or a YOLO .pt file
+(fast on CPU, set HF_OBJECT_MODEL=yolov8n.pt).
 
 `conf` here is only the FLOOR passed to the model; the real per-class
 thresholds are applied afterwards in app.postprocess (profile.json)."""
@@ -14,6 +15,16 @@ from app.config import ANIMAL_CLASSES, PERSON_CLASSES, VEHICLE_CLASSES
 from app.types import Detection
 
 log = logging.getLogger("gate_ai.objects")
+
+
+def _kind(name):
+    if name in VEHICLE_CLASSES:
+        return "vehicle"
+    if name in ANIMAL_CLASSES:
+        return "animal"
+    if name in PERSON_CLASSES:
+        return "person"
+    return None
 
 
 class HFObjectDetector:
@@ -52,13 +63,23 @@ class HFObjectDetector:
         dets = []
         for score, label, box in zip(scores, labels, boxes):
             name = self.id2label[int(label)]
-            if name in VEHICLE_CLASSES:
-                kind = "vehicle"
-            elif name in ANIMAL_CLASSES:
-                kind = "animal"
-            elif name in PERSON_CLASSES:
-                kind = "person"
-            else:
-                continue
-            dets.append(Detection(kind, name, float(score), tuple(float(v) for v in box)))
+            kind = _kind(name)
+            if kind:
+                dets.append(Detection(kind, name, float(score), tuple(float(v) for v in box)))
+        return dets
+
+
+class YoloObjectDetector:
+    def __init__(self, weights: str, conf: float):
+        from ultralytics import YOLO
+        self.m, self.conf = YOLO(weights), conf
+
+    def detect(self, frame_bgr):
+        r = self.m.predict(frame_bgr, imgsz=640, conf=self.conf, verbose=False)[0]
+        dets = []
+        for b in r.boxes:
+            name = r.names[int(b.cls)]
+            kind = _kind(name)
+            if kind:
+                dets.append(Detection(kind, name, float(b.conf), tuple(float(v) for v in b.xyxy[0])))
         return dets

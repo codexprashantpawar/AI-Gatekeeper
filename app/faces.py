@@ -8,6 +8,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import onnxruntime as ort
+ort.set_default_logger_severity(3)  # hide harmless shape warnings; errors still show
 
 from app.config import settings
 
@@ -96,6 +97,21 @@ class FaceEngine:
         m = self.c["min_face_px"]
         fs = [f for f in self.detect(img) if min(f.bbox[2] - f.bbox[0], f.bbox[3] - f.bbox[1]) >= m]
         return self.embed(img, fs)
+
+    def faces_in(self, img, boxes, pad=0.1, upper=0.45):
+        h, w = img.shape[:2]
+        out = []
+        for x1, y1, x2, y2 in boxes:
+            bw, bh = x2 - x1, y2 - y1
+            ox, oy = max(0, int(x1 - bw * pad)), max(0, int(y1 - bh * pad))
+            ex, ey = min(w, int(x2 + bw * pad)), min(h, int(y1 + bh * upper))
+            if ex - ox < 16 or ey - oy < 16:
+                continue
+            for f in self.faces(img[oy:ey, ox:ex]):
+                f.bbox = (f.bbox[0] + ox, f.bbox[1] + oy, f.bbox[2] + ox, f.bbox[3] + oy)
+                f.kps = f.kps + np.array([ox, oy], np.float32)
+                out.append(f)
+        return out
 
 
 def quality(img, f, c):
