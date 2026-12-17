@@ -180,6 +180,7 @@ class Detector(threading.Thread):
             except Exception:
                 import traceback; traceback.print_exc()
                 dets = []
+                print("dets", [(d.kind, round(d.confidence, 2), d.extra.get("plate_status"), d.extra.get("plate_raw")) for d in dets])
             for p in dets:
                 if p.kind == "plate" and p.extra.get("plate_text"):
                    p.extra["text"] = p.extra["plate_text"]
@@ -203,8 +204,8 @@ class Detector(threading.Thread):
                 fmin, rpx = float(fc["min_score"]), int(fc["min_recog_px"])
                 big = lambda x: min(x.bbox[2] - x.bbox[0], x.bbox[3] - x.bbox[1]) >= rpx
                 inside = lambda x, b: b[0] <= (x.bbox[0] + x.bbox[2]) / 2 <= b[2] and b[1] <= (x.bbox[1] + x.bbox[3]) / 2 <= b[3]
-                fs = [x for x in self.faces.faces(f) if x.score >= fmin and big(x)]
-                people = [p for p in dets if p.kind == "person" and not any(inside(x, p.bbox) for x in fs)]
+                fs = []
+                people = [p for p in dets if p.kind == "person"]
                 if people:
                     fs += [x for x in self.faces.faces_in(f, [p.bbox for p in people]) if x.score >= fmin and big(x)]
                 for x in fs:
@@ -297,7 +298,7 @@ class Engine:
             elif frame.mean() < 15:
                 st = "image too dark / camera covered"
             else:
-                st = f"{S.label} | AI: {detector.ms} ms/frame | detections: {len(dets)}"
+              st = f"{S.label} {w}x{h} | AI: {detector.ms} ms/frame | detections: {len(dets)}"
             if w > 1280:
                 view = cv2.resize(view, (1280, int(h * 1280 / w)))
             ok, buf = cv2.imencode(".jpg", view, [cv2.IMWRITE_JPEG_QUALITY, 90])

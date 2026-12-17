@@ -30,7 +30,13 @@ class PlateDetector:
 
     def detect(self, frame_bgr, imgsz=None):
         imgsz = imgsz or settings.plate_imgsz
-        return self._dets(self.model(frame_bgr, conf=self.conf, imgsz=imgsz, verbose=False)[0])
+        out = self._dets(self.model(frame_bgr, conf=self.conf, imgsz=imgsz, verbose=False)[0])
+        if out:
+            return out
+        import cv2
+        h, w = frame_bgr.shape[:2]
+        pad = cv2.copyMakeBorder(frame_bgr, 2*h, 2*h, 2*w, 2*w, cv2.BORDER_CONSTANT, value=(114, 114, 114))
+        return self._dets(self.model(pad, conf=self.conf, imgsz=imgsz, verbose=False)[0], -2*w, -2*h)
 
     def detect_in_boxes(self, frame_bgr, boxes, pad: float = 0.05, imgsz: int = 640):
         """Search for plates only inside the given (vehicle) boxes, one batched call.

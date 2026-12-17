@@ -23,6 +23,8 @@ class Settings:
     conf_objects: float = float(os.getenv("CONF_OBJECTS", "0.5"))   # fallback; per-class values live in profile.json
     conf_plate: float = float(os.getenv("CONF_PLATE", "0.4"))
     plate_imgsz: int = int(os.getenv("PLATE_IMGSZ", "960"))
+    # obj_imgsz: int = int(os.getenv("OBJ_IMGSZ", "960"))
+    obj_imgsz: int = int(os.getenv("OBJ_IMGSZ", "640"))
     ocr_model: str = os.getenv("OCR_MODEL", "cct-s-v2-global-model")
     cooldown_seconds: float = float(os.getenv("COOLDOWN_SECONDS", "10"))
     output_dir: Path = Path(os.getenv("OUTPUT_DIR", "output"))

@@ -11,7 +11,8 @@ import torch
 from PIL import Image
 from transformers import AutoImageProcessor, AutoModelForObjectDetection
 
-from app.config import ANIMAL_CLASSES, PERSON_CLASSES, VEHICLE_CLASSES
+# from app.config import ANIMAL_CLASSES, PERSON_CLASSES, VEHICLE_CLASSES
+from app.config import ANIMAL_CLASSES, PERSON_CLASSES, VEHICLE_CLASSES, settings
 from app.types import Detection
 
 log = logging.getLogger("gate_ai.objects")
@@ -75,7 +76,7 @@ class YoloObjectDetector:
         self.m, self.conf = YOLO(weights), conf
 
     def detect(self, frame_bgr):
-        r = self.m.predict(frame_bgr, imgsz=640, conf=self.conf, verbose=False)[0]
+        r = self.m.predict(frame_bgr, imgsz=settings.obj_imgsz, conf=self.conf, verbose=False)[0]
         dets = []
         for b in r.boxes:
             name = r.names[int(b.cls)]

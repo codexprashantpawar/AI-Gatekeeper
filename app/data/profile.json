@@ -18,7 +18,7 @@
     "tiling": {
       "_comment": "Finds small/far objects by also detecting on overlapping crops. enabled = single images, enabled_video = video/live. Costs (rows*cols+1) detector calls per frame: GPU only for video.",
       "enabled": true,
-      "enabled_video": false,
+      "enabled_video": true,
       "rows": 2,
       "cols": 2,
       "overlap": 0.2,
@@ -38,11 +38,11 @@
     "repo": "public-data/insightface",
     "det_file": "models/buffalo_l/det_10g.onnx",
     "rec_file": "models/buffalo_l/w600k_r50.onnx",
-    "det_size": 960,
+    "det_size": 640,
     "det_conf": 0.5,
     "nms_iou": 0.4,
     "min_face_px": 24,
-    "min_recog_px": 48,
+    "min_recog_px": 40,
     "min_score": 0.5,
     "max_person_crops": 3,
     "match_threshold": 0.4,
@@ -77,7 +77,7 @@
   },
 
   "plate": {
-    "require_vehicle": true,
+    "require_vehicle": false,
     "search_in_crops": true,
     "crop_imgsz": 640,
     "min_vehicle_px": 80,
@@ -88,7 +88,7 @@
     "two_row_max_aspect": 2.2,
 
     "quality": {
-      "min_width": 48,
+      "min_width": 32,
       "min_height": 14,
       "min_aspect": 1.0,
       "max_aspect": 8.0,

@@ -56,6 +56,7 @@ class Pipeline:
         self.tracker = IoUTracker(**self.profile["tracking"])
         self.voters = {}
         self.timings = {}
+        self.last_objs = []
         self._frame_no = 0
         self._last_event = {}
         self.reset()
@@ -79,6 +80,7 @@ class Pipeline:
 
         t = time.perf_counter()
         objs = self._detect_objects(frame, tracking)
+        self.last_objs = objs
         tm["objects_ms"] = self._ms(t)
 
         t = time.perf_counter()
