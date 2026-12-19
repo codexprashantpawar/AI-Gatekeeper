@@ -7,9 +7,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 import cv2
 import torch
-from app.config import settings
-from app.detectors.hf_objects import HFObjectDetector
-from app.detectors.plate import PlateDetector, PlateReader
+from app.config import load_profile, settings
+from app.roi import load_zone, save_zone
 from app.evidence import crop, save_event
 from app.pipeline import Pipeline
 from app.faces import FaceEngine, Gallery
@@ -102,8 +101,20 @@ PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name
      <span id="st" class="text-code-sm text-on-surface-variant truncate">...</span>
     </div>
     <div class="relative h-[520px] bg-primary flex items-center justify-center">
-     <img id="v" alt="" class="max-w-full max-h-full">
+     <img id="v" alt="" class="max-w-full max-h-full" draggable="false">
+     <canvas id="laneOverlay" class="absolute" style="pointer-events:none"></canvas>
      <div class="scan" id="ov"><div class="beam"></div><div class="ring"></div><b>AI SCANNING</b><i>PERSON // FACE // VEHICLE // PLATE</i></div>
+    </div>
+    <div class="p-4 flex flex-col gap-2">
+     <div class="flex flex-wrap items-center gap-3">
+      <b class="text-primary">Distant plates</b>
+      <label><input type="checkbox" id="laneOn"> Enable</label>
+      <button id="laneDraw" class="px-3 py-2 rounded-lg bg-surface-container">Draw lane</button>
+      <button id="laneSave" class="px-3 py-2 rounded-lg bg-secondary text-white">Save lane</button>
+      <button id="laneCancel" class="px-2 py-2">Cancel</button>
+      <span id="laneMsg" role="status" class="text-body-sm"></span>
+     </div>
+     <div id="laneDebug" class="text-code-sm text-on-surface-variant whitespace-pre-line"></div>
     </div>
    </section>
 
@@ -144,6 +155,7 @@ PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name
 </div></main></div>
 <div id="toast" class="hidden fixed bottom-6 right-6 z-50 px-4 py-2 rounded-lg bg-primary text-white text-label-md shadow-lg"></div>
 
+<script src="/static/lane.js"></script>
 <script>
 const $=i=>document.getElementById(i),esc=t=>String(t).replace(/[&<>"']/g,c=>"&#"+c.charCodeAt(0)+";");
 let last=-1,lp=-1,lm=-1,evs=[],ack=-1,file=null;
@@ -166,6 +178,8 @@ function draw(){const q=$("q").value.trim().toLowerCase();
 async function tick(){
  try{
   const s=await (await fetch("/api/state")).json(),c=s.cnt||{},a=c.unknown||0,off=/disconnected/.test(s.status);
+  window.updateLane(s);
+  if(s.no_faces)$("reg").style.display="none";
   $("st").textContent=$("hs").textContent=s.status.toUpperCase();
   $("cs").textContent=off?"Camera Offline":"Camera Online";$("cd").className="w-2 h-2 rounded-full "+(off?"bg-error":"bg-secondary");
   for(const [k,i] of [["person","n1"],["vehicle","n2"],["plate","n3"],["known","n4"],["unknown","n5"]])$(i).textContent=c[k]||0;
@@ -213,6 +227,8 @@ class State:
         self.lock = threading.Lock()
         self.jpg, self.status, self.ms = None, "starting", 0
         self.events, self.imgs, self.plate = [], {}, None
+        self.zone = load_zone(load_profile())
+        self.debug = {}
         self.nid, self.save = 0, False
         self.src, self.cam, self.label = None, "", "CAMERA"
         self.cnt = {}
@@ -250,6 +266,8 @@ def say(t):
 G = Gallery()
 S.last = None
 S.scan = False
+S.no_faces = False
+S.reader = None
 
 
 class H(BaseHTTPRequestHandler):
@@ -271,7 +289,7 @@ class H(BaseHTTPRequestHandler):
         elif p == "/api/state":
             with S.lock:
                 body = json.dumps(dict(status=S.status, plate=S.plate, events=S.events, scan=S.scan, msg=S.msg,
-                                       cnt=S.cnt, faces=list(dict.fromkeys(list(G.names)))))
+                                       no_faces=S.no_faces, zone=S.zone, diagnostics=S.debug, cnt=S.cnt, faces=list(dict.fromkeys(list(G.names)))))
             self.send(body.encode(), "application/json")
         elif p.startswith("/img/"):
             k = p[5:]
@@ -303,7 +321,24 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urlparse(self.path)
-        if u.path == "/save":
+        if S.no_faces and u.path.startswith("/faces/"):
+            return self.send(b"Face registry disabled for plate tests", "text/plain", 409)
+        if u.path == "/api/zone":
+            try:
+                n = int(self.headers.get("Content-Length", 0))
+                if not 0 < n <= 1024 or self.headers.get_content_type() != "application/json":
+                    raise ValueError("Expected a small JSON zone")
+                value = json.loads(self.rfile.read(n))
+                with S.lock:
+                    S.zone = save_zone(value)
+                if S.still and S.reader:
+                    with S.reader.lock:
+                        S.reader.seq += 1
+            except ValueError as e:
+                return self.send(str(e).encode(), "text/plain", 400)
+            except OSError:
+                return self.send(b"Unable to save lane", "text/plain", 500)
+        elif u.path == "/save":
             S.save = True
         elif u.path == "/faces/clear":
             G.clear()
@@ -364,6 +399,10 @@ class Reader(threading.Thread):
         self.stop, self.ok = False, False
         self.seq = self.seen = 0
         self.sync = False
+        self.replay_all = False
+        self.published = -1
+        self.clip_frame = 0
+        self.clip_fps = 25
 
     def run(self):
         while not self.stop:
@@ -393,22 +432,35 @@ class Reader(threading.Thread):
                 time.sleep(1)
                 continue
             fps = cap.get(cv2.CAP_PROP_FPS) or 25
+            if self.replay_all and local:
+                self.clip_frame, self.clip_fps = 0, fps if fps > 0 else 25
             while not self.stop and self.url == url:
                 ok, f = cap.read()
                 if not ok:
                     self.ok = local  # a file just ended: play it again
                     break
                 with self.lock:
+                    if url != self.url:
+                        break
+                    if self.replay_all and local:
+                        self.clip_frame += 1
                     self.frame = f
                     self.seq += 1
                 self.ok = True
                 if local:  # file: hold until the AI has seen this frame, then skip ahead to stay in real time
+                    if self.replay_all:
+                        while self.published < self.seq and not self.stop and self.url == url:
+                            time.sleep(0.02)
+                        continue
                     t = time.time()
                     while self.seen < self.seq and not self.stop and self.url == url and time.time() - t < 15:
                         time.sleep(0.02)
                     for _ in range(int((time.time() - t) * fps)):
                         cap.grab()
             cap.release()
+            if self.replay_all and local:
+                while not self.stop and self.url == url:
+                    time.sleep(.1)
 
     def get(self):
         with self.lock:
@@ -418,31 +470,35 @@ class Reader(threading.Thread):
 class Detector(threading.Thread):
     """Runs AI in the background on the latest frame."""
 
-    def __init__(self, reader):
+    def __init__(self, reader, no_faces=False):
         super().__init__(daemon=True)
         self.reader, self.stop = reader, False
         self.pipe = Pipeline()
         self.reset_pending, self.last_seq = False, -1
-        self.faces = FaceEngine()
-        self.out, self.ms = ([], None, 0), 0
+        self.faces = None if no_faces else FaceEngine()
+        self.out, self.ms = ([], None, 0, {}), 0
 
     def run(self):
         while not self.stop:
-            f = self.reader.get()
+            with self.reader.lock:
+                seq = self.reader.seq
+                source = self.reader.url
+                f = self.reader.frame
             if f is None:
                 time.sleep(0.05)
                 continue
-            seq = self.reader.seq
             if seq == self.last_seq:  # same frame as last time: never count a frame twice
                 time.sleep(0.01)
                 continue
             self.last_seq = seq
+            f = f.copy()
             if self.reset_pending:  # source changed: forget old tracks / plate votes
                 self.reset_pending = False
                 self.pipe.reset()
             t = time.time()
             still = self.reader.sync and Path(str(self.reader.url)).suffix.lower() in IMG
             try:
+                self.pipe.set_zone(S.zone)
                 dets = [] if S.enroll and not still else self.pipe.analyse(f, tracking=not still)
             except Exception:
                 import traceback; traceback.print_exc()
@@ -452,7 +508,7 @@ class Detector(threading.Thread):
                     p.extra["text"] = p.extra["plate_text"]  # text is shown only once the plate is confirmed
             # ignore weak face hits (e.g. animals); threshold comes from settings.face_min_score
             fmin = float(getattr(settings, "face_min_score", 0.6))
-            fs = [x for x in self.faces.faces(f) if x.score >= fmin]
+            fs = [x for x in self.faces.faces(f) if x.score >= fmin] if self.faces else []
             S.last, S.still = (f, fs), still
             en = S.enroll
             if en and not still:
@@ -464,7 +520,14 @@ class Detector(threading.Thread):
                 n, sim = G.match(x.emb)
                 dets.append(Detection("face", "face", sim if G.names else x.score, x.bbox,
                                       extra={"text": (n or "UNKNOWN") if G.names else "FACE", "known": n is not None}))
-            self.out = (dets, gray(f), t)
+            if source != self.reader.url or self.reset_pending:
+                continue
+            debug = self.pipe.diagnostics
+            if self.reader.replay_all and self.reader.sync and not still:
+                debug = {**debug, "clip_frame": self.reader.clip_frame}
+            S.debug = debug
+            best = {i: self.pipe.best_plate(d) for i, d in enumerate(dets) if d.kind == "plate"}
+            self.out = (dets, gray(f), t, best)
             self.ms = int((time.time() - t) * 1000)
             self.reader.seen = seq
 
@@ -475,26 +538,36 @@ def main():
                     help="phone URL, .../video stream, RTSP, or 0 for laptop webcam")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--no-camera", action="store_true", help="start without a camera (upload testing only)")
+    ap.add_argument("--no-faces", action="store_true", help="plate testing without loading face weights")
+    ap.add_argument("--every-frame", action="store_true", help="process uploaded clips once without skipping frames")
+    ap.add_argument("--no-browser", action="store_true", help="do not open a browser automatically")
     a = ap.parse_args()
+    S.no_faces = a.no_faces
 
     torch.set_num_threads(max(1, (os.cpu_count() or 4) - 2))
     reader = Reader(None if a.no_camera else a.url)
     S.cam = int(a.url) if str(a.url).isdigit() else a.url  # "Live Camera" button still works later
+    S.reader = reader
+    reader.replay_all = a.every_frame
     reader.start()
-    detector = Detector(reader)
+    detector = Detector(reader, no_faces=a.no_faces)
     detector.start()
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), H)
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     url = f"http://localhost:{a.port}"
     print(f"Live view running at {url}  (Ctrl+C = quit)")
-    webbrowser.open(url)
+    if not a.no_browser:
+        webbrowser.open(url)
 
     last = {}
     try:
         while True:
             if S.src:
-                reader.url, S.src = S.src, None
+                with reader.lock:
+                    reader.url, S.src = S.src, None
+                    reader.frame = None
+                    detector.reset_pending = True
                 S.label = "CAMERA" if reader.url == S.cam else Path(reader.url).name.split("_", 1)[-1]
                 last.clear()
                 with S.lock:
@@ -502,13 +575,14 @@ def main():
                     S.imgs.clear()
                     S.plate = None
                     S.cnt = {}
-                with reader.lock:
-                    reader.frame = None
-                detector.out = ([], None, 0)
-                detector.reset_pending = True
+                detector.out = ([], None, 0, {})
+                S.debug = {}
                 S.last = None
                 S.scan = Path(str(reader.url)).is_file()
                 S.enroll = None
+            if reader.replay_all and reader.sync and reader.published == reader.seq and not S.save:
+                time.sleep(0.03)
+                continue
             frame = reader.get()
             if frame is None:
                 if reader.url is None:
@@ -523,7 +597,7 @@ def main():
                 S.status = f"scanning {S.label}..."
                 time.sleep(0.02)
                 continue
-            dets, ref, t0 = detector.out
+            dets, ref, t0, best = detector.out
             h, w = frame.shape[:2]
             (dx, dy), resp = cv2.phaseCorrelate(ref, gray(frame)) if ref is not None and not reader.sync else ((0, 0), 1)
             if not reader.sync and (time.time() - t0 > 5 or resp < 0.05):
@@ -534,8 +608,10 @@ def main():
                               extra=d.extra) for d in dets]
 
             view = frame.copy()
-            now = time.time()
-            for d in dets:
+            replay = reader.replay_all and reader.sync and Path(str(reader.url)).suffix.lower() not in IMG
+            # Frame-by-frame inference may take longer than the recorded passage.
+            now = reader.clip_frame / reader.clip_fps if replay else time.time()
+            for index, d in enumerate(dets):
                 x1, y1, x2, y2 = map(int, d.bbox)
                 col = (FACE_OK if d.extra.get("known") else FACE_NO) if d.kind == "face" else BLUE if d.kind == "vehicle" else GREEN
                 brackets(view, x1 + 5, y1 + 5, x2 + 5, y2 + 5, (0, 70, 0), 3)
@@ -549,9 +625,12 @@ def main():
 
                 cx, cy = (d.bbox[0] + d.bbox[2]) / 2, (d.bbox[1] + d.bbox[3]) / 2
                 key = (d.kind, d.extra.get("text") or d.label, int(cx * 4 / w), int(cy * 4 / h))
-                if (key not in last) if (reader.sync and Path(str(reader.url)).suffix.lower() in IMG) else (now - last.get(key, 0) > settings.cooldown_seconds):
+                if replay and d.kind == "plate" and d.extra.get("plate_confirmed"):
+                    key = (d.kind, d.extra["plate_text"])
+                still = reader.sync and Path(str(reader.url)).suffix.lower() in IMG
+                if key not in last or (not still and now - last[key] > settings.cooldown_seconds):
                     last[key] = now
-                    S.add(d, crop(frame, d.bbox, 0.1))
+                    S.add(d, best[index] if best.get(index) is not None else crop(frame, d.bbox, 0.1))
 
             if not reader.ok:
                 st = "camera disconnected - reconnecting"
@@ -572,6 +651,8 @@ def main():
                 meta, folder = save_event(frame, dets, settings.camera_id)
                 print("saved", folder)
             S.save = False
+            if reader.replay_all and reader.sync:
+                reader.published = reader.seen
             time.sleep(0.02)
     except KeyboardInterrupt:
         pass

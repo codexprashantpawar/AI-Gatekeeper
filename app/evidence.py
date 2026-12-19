@@ -46,7 +46,7 @@ def save_event(frame, dets, camera_id, out_dir=None):
             "confidence": round(det.confidence, 4),
             "bbox_xyxy": [round(v, 1) for v in det.bbox],
             "linked_vehicle_index": det.linked_vehicle,
-            "plate_text": det.extra.get("text"),
+            "plate_text": det.extra.get("text") or det.extra.get("plate_text"),
             "crop_file": fname,
         })
     cv2.imwrite(str(d / "annotated.jpg"), ann)

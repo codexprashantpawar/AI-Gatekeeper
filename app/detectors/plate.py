@@ -1,5 +1,6 @@
 """Number-plate DETECTION (YOLO weights) and plate-text RECOGNITION (fast-plate-ocr)."""
 import logging
+import os
 from pathlib import Path
 
 from app.config import settings
@@ -38,7 +39,7 @@ class PlateDetector:
         pad = cv2.copyMakeBorder(frame_bgr, 2*h, 2*h, 2*w, 2*w, cv2.BORDER_CONSTANT, value=(114, 114, 114))
         return self._dets(self.model(pad, conf=self.conf, imgsz=imgsz, verbose=False)[0], -2*w, -2*h)
 
-    def detect_in_boxes(self, frame_bgr, boxes, pad: float = 0.05, imgsz: int = 640):
+    def detect_in_boxes(self, frame_bgr, boxes, pad: float = 0.05, imgsz: int = 640, conf=None):
         """Search for plates only inside the given (vehicle) boxes, one batched call.
         Small plates get far more pixels this way than in a full-frame pass.
         Each result carries extra['src_box'] = index into `boxes`."""
@@ -56,7 +57,7 @@ class PlateDetector:
         if not crops:
             return []
         out = []
-        results = self.model(crops, conf=self.conf, imgsz=imgsz, verbose=False)
+        results = self.model(crops, conf=self.conf if conf is None else conf, imgsz=imgsz, verbose=False)
         for r, (ox, oy), i in zip(results, origins, src):
             out += self._dets(r, ox, oy, {"src_box": i})
         return out
@@ -71,7 +72,14 @@ class PlateReader:
 
     def __init__(self, model):
         from fast_plate_ocr import LicensePlateRecognizer
-        self.m = LicensePlateRecognizer(model)
+        device = os.getenv("OCR_DEVICE")
+        options = {"device": device} if device else {}
+        if device == "cpu":
+            import onnxruntime as ort
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = 2
+            options["sess_options"] = opts
+        self.m = LicensePlateRecognizer(model, **options)
         self._alphabet = self._find_alphabet()
         if self._alphabet is None:
             log.info("PlateReader: per-character alternatives unavailable (alphabet not found)")

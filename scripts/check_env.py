@@ -21,13 +21,19 @@ def libs():
 
 
 def objects():
-    from app.detectors.hf_objects import HFObjectDetector
+    from app.detectors.hf_objects import HFObjectDetector, YoloObjectDetector
+    if settings.hf_object_model.endswith(".pt"):
+        d = YoloObjectDetector(settings.hf_object_model, settings.conf_objects)
+        return f"{settings.hf_object_model} loaded, {len(d.m.names)} classes"
     d = HFObjectDetector(settings.hf_object_model, settings.conf_objects)
     return f"{settings.hf_object_model} loaded, {len(d.classes())} classes"
 
 
 def plate():
-    from app.detectors.plate import PlateDetector
+    if settings.plate_weights.lower().endswith(".onnx"):
+        from app.detectors.plate_onnx import OnnxPlateDetector as PlateDetector
+    else:
+        from app.detectors.plate import PlateDetector
     return f"classes={PlateDetector(settings.plate_weights, settings.conf_plate).classes()}"
 
 

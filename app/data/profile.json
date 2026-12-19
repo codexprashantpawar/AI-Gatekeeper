@@ -34,6 +34,24 @@
     }
   },
 
+  "far": {
+    "enabled": false,
+    "roi": [0.15, 0.25, 0.85, 0.60],
+    "tile_px": 640,
+    "overlap": 0.22,
+    "max_tiles": 8,
+    "batch_size": 4,
+    "imgsz": 640,
+    "confidence": 0.25,
+    "max_width": 120,
+    "min_width": 38,
+    "min_height": 9,
+    "enhance": true,
+    "min_share": 0.75,
+    "min_reads": 3,
+    "track_gate": 2.0
+  },
+
   "face": {
     "repo": "public-data/insightface",
     "det_file": "models/buffalo_l/det_10g.onnx",

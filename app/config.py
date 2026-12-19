@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 # load_dotenv() 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=True)
 
-_DEFAULT_PROFILE = Path(__file__).parent / "data" / "profile.json"
+DEFAULT_PROFILE = Path(__file__).parent / "data" / "profile.json"
 
 
 def _flag(name: str, default: str) -> bool:
@@ -30,7 +30,7 @@ class Settings:
     output_dir: Path = Path(os.getenv("OUTPUT_DIR", "output"))
     tz_offset_hours: float = float(os.getenv("LOCAL_TZ_OFFSET_HOURS", "5.5"))
     # new
-    profile_path: Path = Path(os.getenv("PROFILE_PATH", str(_DEFAULT_PROFILE)))
+    profile_path: Path = Path(os.getenv("PROFILE_PATH", str(DEFAULT_PROFILE)))
     tracking_enabled: bool = _flag("TRACKING", "1")
     hf_fp16: bool = _flag("HF_FP16", "0")        # try on GPU; keep 0 until you have compared outputs
     log_timings: bool = _flag("LOG_TIMINGS", "1")

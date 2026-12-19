@@ -5,7 +5,8 @@ from pathlib import Path
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 import cv2
 import torch
-from app.config import settings
+from app.config import load_profile, settings
+from app.roi import load_zone
 from app.evidence import crop, save_event
 from app.faces import FaceEngine, Gallery
 from app.pipeline import Pipeline
@@ -23,6 +24,8 @@ class State:
         self.lock = threading.Lock()
         self.jpg, self.status = None, "starting"
         self.events, self.imgs, self.plate = [], {}, None
+        self.zone = load_zone(load_profile())
+        self.debug = {}
         self.nid, self.save = 0, False
         self.src, self.cam, self.label = None, "", "CAMERA"
         self.cnt, self.scan, self.msg = {}, False, (0, "")
@@ -63,7 +66,7 @@ G = Gallery()
 def state():
     with S.lock:
         return dict(status=S.status, plate=S.plate, events=S.events, scan=S.scan, msg=S.msg,
-                    cnt=S.cnt, faces=list(dict.fromkeys(list(G.names))))
+                    zone=S.zone, diagnostics=S.debug, cnt=S.cnt, faces=list(dict.fromkeys(list(G.names))))
 
 
 def get_img(k):
@@ -132,6 +135,8 @@ class Reader(threading.Thread):
                     self.ok = local
                     break
                 with self.lock:
+                    if url != self.url:
+                        break
                     self.frame = f
                     self.seq += 1
                 self.ok = True
@@ -157,25 +162,29 @@ class Detector(threading.Thread):
         self.pipe = Pipeline()
         self.reset_pending, self.last_seq = False, -1
         self.faces = FaceEngine()
-        self.out, self.ms = ([], None, 0), 0
+        self.out, self.ms = ([], None, 0, {}), 0
 
     def run(self):
         while not self.stop:
-            f = self.reader.get()
+            with self.reader.lock:
+                seq = self.reader.seq
+                source = self.reader.url
+                f = self.reader.frame
             if f is None:
                 time.sleep(0.05)
                 continue
-            seq = self.reader.seq
             if seq == self.last_seq:
                 time.sleep(0.01)
                 continue
             self.last_seq = seq
+            f = f.copy()
             if self.reset_pending:
                 self.reset_pending = False
                 self.pipe.reset()
             t = time.time()
             still = self.reader.sync and Path(str(self.reader.url)).suffix.lower() in IMG
             try:
+                self.pipe.set_zone(S.zone)
                 dets = self.pipe.analyse(f, tracking=not still)
             except Exception:
                 import traceback; traceback.print_exc()
@@ -215,7 +224,11 @@ class Detector(threading.Thread):
                                                  "emb": x.emb}))
             except Exception:
              import traceback; traceback.print_exc()
-            self.out = (dets, gray(f), t)
+            if source != self.reader.url or self.reset_pending:
+                continue
+            S.debug = self.pipe.diagnostics
+            best = {i: self.pipe.best_plate(d) for i, d in enumerate(dets) if d.kind == "plate"}
+            self.out = (dets, gray(f), t, best)
             self.ms = int((time.time() - t) * 1000)
             self.reader.seen = seq
 
@@ -247,15 +260,16 @@ class Engine:
         reader, detector, last = self.reader, self.detector, {}
         while not self.stop:
             if S.src:
-                reader.url, S.src = S.src, None
+                with reader.lock:
+                    reader.url, S.src = S.src, None
+                    reader.frame = None
+                    detector.reset_pending = True
                 S.label = "CAMERA" if reader.url == S.cam else Path(str(reader.url)).name.split("_", 1)[-1]
                 last.clear()
                 with S.lock:
                     S.events.clear(); S.imgs.clear(); S.plate = None; S.cnt = {}
-                with reader.lock:
-                    reader.frame = None
-                detector.out = ([], None, 0)
-                detector.reset_pending = True
+                detector.out = ([], None, 0, {})
+                S.debug = {}
                 S.scan = Path(str(reader.url)).is_file()
             frame = reader.get()
             if frame is None:
@@ -266,7 +280,7 @@ class Engine:
                 S.status = f"scanning {S.label}..."
                 time.sleep(0.02)
                 continue
-            dets, ref, t0 = detector.out
+            dets, ref, t0, best = detector.out
             h, w = frame.shape[:2]
             (dx, dy), resp = cv2.phaseCorrelate(ref, gray(frame)) if ref is not None and not reader.sync else ((0, 0), 1)
             if not reader.sync and (time.time() - t0 > 5 or resp < 0.05):
@@ -276,7 +290,7 @@ class Engine:
                               (d.bbox[0] + dx, d.bbox[1] + dy, d.bbox[2] + dx, d.bbox[3] + dy), extra=d.extra)
                     for d in dets]
             view, now = frame.copy(), time.time()
-            for d in dets:
+            for index, d in enumerate(dets):
                 x1, y1, x2, y2 = map(int, d.bbox)
                 col = (FACE_OK if d.extra.get("known") else FACE_NO) if d.kind == "face" else BLUE if d.kind == "vehicle" else GREEN
                 brackets(view, x1, y1, x2, y2, col, 3)
@@ -292,7 +306,7 @@ class Engine:
                 still = reader.sync and Path(str(reader.url)).suffix.lower() in IMG
                 if (key not in last) if still else (now - last.get(key, 0) > settings.cooldown_seconds):
                     last[key] = now
-                    S.add(d, crop(frame, d.bbox, 0.35 if d.kind == "face" else 0.1))
+                    S.add(d, best[index] if best.get(index) is not None else crop(frame, d.bbox, 0.35 if d.kind == "face" else 0.1))
             if not reader.ok:
                 st = "camera disconnected - reconnecting"
             elif frame.mean() < 15:

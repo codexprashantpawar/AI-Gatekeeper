@@ -8,6 +8,12 @@ AI Gatekeeper is a Python-based computer vision system designed to detect vehicl
 
 The system processes camera input, performs object and license plate detection, generates annotated images, and stores detection evidence for further analysis.
 
+## Distant plate detection
+
+The existing vehicle-first pipeline remains the default. Run `python -m scripts.live_view`, then use **Distant plates → Draw lane** over the approaching traffic in the camera frame. Click **Save lane**. To revert, uncheck **Enable** and save. Only select the part of the image where small plates appear. Mark the distance on the road before selecting the corresponding image area.
+
+See [setup, validation and measured limitations](docs/distant-plates.md) for the offline demo, per-camera settings and video comparison commands.
+
 ## 1. Project Overview
 
 The system uses two computer vision models:
@@ -29,10 +35,10 @@ Detected license plates are cropped and saved as evidence. The system also gener
 | Annotated image generation | Implemented |
 | Evidence storage | Implemented |
 | Event JSON generation | Implemented |
-| License plate OCR | Not implemented |
+| License plate OCR | fast-plate-ocr (separate install) |
 | Face detection | implemented |
-| Database integration | Not implemented |
-| Web UI / Dashboard | Not implemented |
+| Database integration | Optional API |
+| Web UI / Dashboard | scripts.live_view |
 
 ## 3. Technology Stack
 
@@ -74,6 +80,7 @@ python -m venv .venv
 
 ```powershell
 pip install -r requirements.txt
+pip install --no-deps fast-plate-ocr==1.1.0
 ```
 
 **Configure environment variables:**

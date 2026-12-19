@@ -1,0 +1,56 @@
+"""Normalized lane coordinates, stored separately from the checked-in profile."""
+
+import hashlib
+import json
+import logging
+import math
+import os
+import tempfile
+from pathlib import Path
+
+from app.config import settings
+
+
+def validate_zone(value):
+    if not isinstance(value, dict) or type(value.get("enabled")) is not bool:
+        raise ValueError("enabled must be a boolean")
+    roi = value.get("roi")
+    if (
+        not isinstance(roi, list)
+        or len(roi) != 4
+        or not all(type(x) in (float, int) and 0 <= x <= 1 and math.isfinite(x) for x in roi)
+    ):
+        raise ValueError("Select a rectangle inside the image")
+    if roi[2] - roi[0] < 0.02 or roi[3] - roi[1] < 0.02:
+        raise ValueError("Select a larger rectangle")
+    return {"enabled": value["enabled"], "roi": roi}
+
+
+def zone_path(cfg=settings):
+    key = hashlib.sha256(cfg.camera_id.encode()).hexdigest()[:16]
+    return Path(cfg.output_dir) / "zones" / (key + ".json")
+
+
+def load_zone(profile, cfg=settings):
+    default = validate_zone(profile.get("far", {"enabled": False, "roi": [0, 0, 1, 1]}))
+    path = zone_path(cfg)
+    try:
+        return validate_zone(json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return default
+    except (OSError, ValueError):
+        logging.getLogger(__name__).warning("Unavailable lane settings. Using profile defaults.")
+        return default
+
+
+def save_zone(value, cfg=settings):
+    zone = validate_zone(value)
+    path = zone_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as tmp:
+        json.dump(zone, tmp)
+    try:
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+    return zone

@@ -348,3 +348,17 @@ def test_rules_and_health(c):
     assert face_verdict("Face", None)[1] == "UnauthorizedPerson"
     assert vehicle_verdict("X1", None)[1] == "UnauthorizedVehicle" and vehicle_verdict(None, None)[1] is None
     assert c.get("/api/health").json() == {"status": "ok"}
+
+
+def test_lane_admin_only_and_readback(c, monkeypatch, tmp_path):
+    from api import live
+    from app import roi
+    monkeypatch.setattr(roi, "zone_path", lambda cfg: tmp_path / "zone.json")
+    monkeypatch.setattr(live.le.S, "zone", live.le.S.zone)
+    value = {"enabled": True, "roi": [0.1, 0.2, 0.8, 0.9]}
+    assert c.put("/live/zone", json=value).status_code == 401
+    assert c.put("/live/zone", json=value, headers=auth(c, "view")).status_code == 403
+    admin = auth(c, "admin")
+    assert c.put("/live/zone", json={"enabled": 1}, headers=admin).status_code == 422
+    assert c.put("/live/zone", json=value, headers=admin).json() == value
+    assert c.get("/live/api/state").json()["zone"] == value

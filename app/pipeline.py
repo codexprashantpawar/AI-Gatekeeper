@@ -9,7 +9,9 @@ Dependencies are injectable so the whole flow is unit-testable with stubs."""
 import logging
 import time
 
-from app.config import load_profile, settings
+from app.config import DEFAULT_PROFILE, load_profile, settings
+from app.far_detection import FarLane
+from app.roi import load_zone, validate_zone
 from app.plate_rules import PlateRules
 from app.plate_vote import PlateVoter
 from app.postprocess import _area, nms, suppress
@@ -42,7 +44,11 @@ class Pipeline:
             objects = YoloObjectDetector(m, floor) if m.endswith(".pt") else HFObjectDetector(m, floor, fp16=self.cfg.hf_fp16)
         if plates is None:
             from app.detectors.plate import PlateDetector
-            plates = PlateDetector(self.cfg.plate_weights, self.cfg.conf_plate)
+            if str(self.cfg.plate_weights).lower().endswith(".onnx"):
+                from app.detectors.plate_onnx import OnnxPlateDetector
+                plates = OnnxPlateDetector(self.cfg.plate_weights, self.cfg.conf_plate)
+            else:
+                plates = PlateDetector(self.cfg.plate_weights, self.cfg.conf_plate)
         if reader is _UNSET:
             try:
                 from app.detectors.plate import PlateReader
@@ -59,10 +65,32 @@ class Pipeline:
         self.last_objs = []
         self._frame_no = 0
         self._last_event = {}
+        self.far = None
+        default_zone = self.profile.get("far", {"enabled": False, "roi": [0, 0, 1, 1]})
+        self.zone = load_zone(self.profile, self.cfg) if profile is None else validate_zone(default_zone)
         self.reset()
+
+    def set_zone(self, zone):
+        zone = validate_zone(zone)
+        if self.zone != zone:
+            self.zone = zone
+            self._reset_lane()
+
+    def _reset_lane(self):
+        self.far = None
+        if self.zone["enabled"]:
+            config = {**load_profile(DEFAULT_PROFILE)["far"], **self.profile.get("far", {}), **self.zone}
+            self.far = FarLane(config, self.pp)
+        self.diagnostics = {}
+
+    def best_plate(self, d):
+        if self.far and d.extra.get("zone") == "far" and d.extra.get("plate_confirmed"):
+            return self.far.best.get(d.extra.get("far_id", d.track_id))
+        return None
 
     def reset(self):
         """Forget tracks, plate votes and cooldowns (call when the source changes)."""
+        self._reset_lane()
         self.tracker.reset()
         self.voters.clear()
         self._last_event.clear()
@@ -85,6 +113,8 @@ class Pipeline:
 
         t = time.perf_counter()
         dets = objs + self._detect_plates(frame, objs)
+        large_plates = [d.bbox for d in dets if d.kind == "plate" and
+                        d.bbox[2] - d.bbox[0] > self.far.cfg["max_width"]] if self.far else []
         tm["plate_det_ms"] = self._ms(t)
 
         t = time.perf_counter()
@@ -103,8 +133,31 @@ class Pipeline:
         self._read_plates(frame, dets, tracking)
         tm["ocr_ms"] = self._ms(t)
 
+        lane = {"enabled": self.far is not None, "roi": self.zone["roi"]}
+        if self.far:
+            t = time.perf_counter()
+            try:
+                hits = self.far.analyse(frame, self.plates, dets, tracking,
+                                        self._ocr if self.reader is not None else None, self.rules, large_plates)
+                dets.extend(hits)
+                self._link_plates(dets)
+                lane.update(self.far.stats)
+            except Exception as e:
+                # An optional lane failure must never discard the standard results.
+                log.exception("Far lane failed")
+                self._reset_lane()
+                lane["error"] = type(e).__name__
+            tm["far_ms"] = self._ms(t)
         tm["total_ms"] = round(sum(tm.values()), 1)
         self.timings = tm
+        self.diagnostics = {
+            "resolution": [frame.shape[1], frame.shape[0]], "vehicles": sum(d.kind == "vehicle" for d in objs),
+            "lane": lane, "timings": tm,
+            "plates": [{"zone": d.extra.get("zone", "standard"),
+                        "size": [round(d.bbox[2]-d.bbox[0]), round(d.bbox[3]-d.bbox[1])],
+                        "status": d.extra.get("plate_status"), "reads": d.extra.get("plate_reads", 0),
+                        "sharpness": d.extra.get("quality", {}).get("sharpness")}
+                       for d in dets if d.kind == "plate"]}
         return dets
 
     def _detect_objects(self, frame, tracking):
