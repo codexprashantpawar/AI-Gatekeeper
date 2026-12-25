@@ -22,3 +22,4 @@ class PlateRead:
     text: str
     alts: Optional[list] = None   # per character position: {char: probability}
     region: Optional[str] = None
+    confidence: Optional[float] = None  # OCR character score, excluding padding

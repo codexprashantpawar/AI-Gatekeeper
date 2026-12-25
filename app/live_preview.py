@@ -4,6 +4,7 @@ import time
 
 import cv2
 
+from app.plate_score import scores
 from app.types import Detection
 
 GW, GH = 160, 90
@@ -68,6 +69,12 @@ class PreviewRate:
 def draw(view, detections, sx, sy, *, show_score=False):
     crowded = sum(bool(d.extra.get("plate_confirmed")) for d in detections) > 8
     for d in detections:
+        # Vehicle boxes and unconfirmed plate proposals are internal to ANPR.
+        # Keep person, face and animal overlays unchanged.
+        if d.kind == "vehicle" or (d.kind == "plate" and (
+            not d.extra.get("plate_confirmed") or not d.extra.get("plate_text")
+        )):
+            continue
         x1, y1, x2, y2 = (
             round(a * scale) for a, scale in zip(d.bbox, (sx, sy, sx, sy))
         )
@@ -87,12 +94,14 @@ def draw(view, detections, sx, sy, *, show_score=False):
             cv2.line(view, (x, y), (x + dx * length, y), color, 3)
             cv2.line(view, (x, y), (x, y + dy * length), color, 3)
         text = (
-            d.extra.get("text") or ("number plate" if d.kind == "plate" else d.label)
+            d.extra["plate_text"] if d.kind == "plate" else d.extra.get("text") or d.label
         ).upper()
-        if crowded and d.kind == "plate" and not d.extra.get("plate_confirmed"):
-            continue
-        if show_score and not crowded and not d.extra.get("border_only"):
-            text += f" {d.confidence:.0%}"
+        if show_score and not crowded:
+            details = scores(d)
+            if d.kind == "plate" and details["conf_source"] == "ocr":
+                text += " OCR " + details["conf"]
+            elif not d.extra.get("border_only"):
+                text += " " + details["conf"]
         font = cv2.FONT_HERSHEY_SIMPLEX
         scale = 0.34 if crowded else 0.6
         (tw, th), _ = cv2.getTextSize(text, font, scale, 1)

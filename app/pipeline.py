@@ -9,9 +9,13 @@ Dependencies are injectable so the whole flow is unit-testable with stubs."""
 import logging
 import time
 
+import cv2
+
 from app.config import DEFAULT_PROFILE, load_profile, settings
 from app.far_detection import FarLane
+from app.plate_enhance import context_view
 from app.plate_rules import PlateRules
+from app.plate_score import view_score
 from app.plate_vote import PlateVoter
 from app.postprocess import _area, nms, suppress
 from app.quality import assess, crop_box
@@ -169,6 +173,10 @@ class Pipeline:
             "plates": [{"zone": d.extra.get("zone", "standard"),
                         "roll_deg": d.extra.get("roll_deg"),
                         "size": [round(d.bbox[2]-d.bbox[0]), round(d.bbox[3]-d.bbox[1])],
+                        "detector_conf": round(d.confidence, 4),
+                        "recognition_conf": d.extra.get("recognition_conf"),
+                        "agreement": d.extra.get("plate_conf"),
+                        "refined": bool(d.extra.get("refined")),
                         "status": d.extra.get("plate_status"), "reads": d.extra.get("plate_reads", 0),
                         "sharpness": d.extra.get("quality", {}).get("sharpness")}
                        for d in dets if d.kind == "plate"]}
@@ -243,7 +251,10 @@ class Pipeline:
         alts = None
         if a.alts and b.alts:
             alts = a.alts[: len(a.text)] + b.alts[: len(b.text)]
-        return PlateRead(a.text + b.text, alts)
+        score = None
+        if a.confidence is not None and b.confidence is not None and a.text and b.text:
+            score = (a.confidence ** len(a.text) * b.confidence ** len(b.text)) ** (1 / (len(a.text) + len(b.text)))
+        return PlateRead(a.text + b.text, alts, confidence=score)
 
     def _voter(self, d, tracking):
         v = self.pp["voting"]
@@ -282,7 +293,7 @@ class Pipeline:
                     observed_text = text
                     self._upright[(d.track_id, text)] = upright
                 if weight:
-                    voter.add(text, weight)
+                    voter.add(text, weight, d.extra.get("frame_ocr_conf"))
             else:
                 crop = crop_box(frame, d.bbox, pp["ocr_pad"])
                 ok, weight, info = assess(crop, pp["quality"])
@@ -292,6 +303,24 @@ class Pipeline:
                 else:
                     read = self._ocr(crop)
                     m = self.rules.fit(read.text, read.alts)
+                    candidates = [(read, m)] if m else []
+                    # A larger single-line crop can clip end characters. Verify
+                    # weak reads on two margins before changing the text.
+                    if (tracking and crop.shape[1] >= 96
+                            and crop.shape[1] / crop.shape[0] >= pp["two_row_max_aspect"]
+                            and read.confidence is not None
+                            and (not m or m.cost or read.confidence < .9)):
+                        retries = []
+                        for dx, dy in ((.14, .15), (.20, .03)):
+                            view = context_view(frame, d.bbox, dx, dy)
+                            alt = self._read_once(cv2.cvtColor(view, cv2.COLOR_BGR2RGB))
+                            match = self.rules.fit(alt.text, alt.alts)
+                            if match and match.cost == 0:
+                                retries.append((alt, match))
+                        candidates.extend(retries)
+                        if len(retries) == 2 and retries[0][1].text == retries[1][1].text:
+                            read, m = retries[0]
+                            d.extra["refined"] = True
                     # A truncated read can fit a shorter grammar by changing
                     # a letter to a digit. For small live plates use exact votes
                     # here and let the far reader corroborate corrected strings.
@@ -300,11 +329,13 @@ class Pipeline:
                         m = None
                     observed_text = m.text if m else None
                     d.extra["plate_raw"] = read.text
-                    voter.add(m.text if m else None, weight * (m.score if m else 1.0))
+                    voter.add(observed_text, weight * (m.score if m else 1.0),
+                              view_score(candidates, observed_text))
                     d.extra["plate_status"] = "reading"
             res = voter.result()
             d.extra["plate_candidate"] = res.text
             d.extra["plate_conf"] = round(float(res.share), 3)
+            d.extra["recognition_conf"] = res.recognition_conf
             d.extra["plate_reads"] = int(res.reads)
             if res.confirmed:
                 d.extra["fresh_read"] = observed_text == res.text

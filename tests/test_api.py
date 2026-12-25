@@ -476,3 +476,28 @@ def test_crowded_plate_grid_through_ocr_and_storage(c, monkeypatch, tmp_path):
         assert len(records) == 120
         assert {v.plate for v in records} == set(expected.values())
         assert all(Path(v.snapshot).is_file() for v in records)
+
+
+def test_live_plate_scores_keep_detector_and_recognition_separate(c, monkeypatch, tmp_path):
+    from api import events
+    from api.models import VehDet
+    from app.types import Detection
+
+    state = events.le.State()
+    monkeypatch.setattr(events.le, "S", state)
+    monkeypatch.setattr(events, "_cache", {})
+    monkeypatch.setattr(events.cfg, "media_dir", str(tmp_path))
+    plate = Detection("plate", "plate", .77, (0, 0, 100, 30), extra={
+        "plate_text": "GJ05AB1234", "plate_confirmed": True, "plate_reads": 3,
+        "plate_conf": 1., "recognition_conf": .9456,
+    })
+    state.add(plate, np.full((30, 100, 3), 127, dtype=np.uint8))
+    status = c.get("/live/api/state").json()
+    assert status["plate"]["conf"] == "95%"
+    assert status["plate"]["conf_source"] == "ocr"
+    assert status["events"][0]["detector_conf"] == .77
+    with Session() as db:
+        events._drain_live(db, db.get(Camera, 1), 0)
+        row = db.query(VehDet).one()
+        assert row.conf == pytest.approx(.77)
+        assert row.plate_conf == pytest.approx(.9456)

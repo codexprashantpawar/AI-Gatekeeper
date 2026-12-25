@@ -179,3 +179,41 @@ def test_auto_tilt_recovers_tile_only_plate_without_starving_other_tiles(monkeyp
     assert [len(hits) for hits, _ in results] == [0, 1, 1, 1]
     assert all(stats["tiles"] <= 4 for _, stats in results)
     assert set(tiles) <= seen
+
+
+def test_tilted_refinement_requires_matching_text_and_one_vote_per_frame():
+    from app.types import PlateRead
+
+    p = make()
+    seen = []
+    def recognize(view):
+        refined = view.shape[:2] == (64, 192)
+        seen.append(refined)
+        return PlateRead(PLATE, confidence=.95 if refined else .77)
+
+    p.reader.read_detailed = recognize
+    for i in range(3):
+        (d,) = p.analyse(scene(), tracking=True, live=True)
+        assert d.extra["plate_reads"] == i+1
+        assert d.extra["plate_confirmed"] == (i == 2)
+        assert d.extra["recognition_conf"] == .95
+    assert seen.count(True) == seen.count(False) == 15
+    p.reset()
+    p.reader.read_detailed = lambda v: PlateRead(
+        "MH02CD3456" if v.shape[:2] == (64, 192) else PLATE, confidence=.77
+    )
+    (d,) = p.analyse(scene(), tracking=True, live=True)
+    assert d.extra["recognition_conf"] < .77 and not d.extra["plate_confirmed"]
+
+
+def test_tight_crop_can_recover_incomplete_tilted_read():
+    from app.types import PlateRead
+
+    p = make()
+    p.reader.read_detailed = lambda view: PlateRead(
+        PLATE if view.shape[:2] == (64, 192) else "?", confidence=.94
+    )
+    for _ in range(3):
+        (d,) = p.analyse(scene(), tracking=True, live=True)
+    assert d.extra["refined"] and d.extra["plate_text"] == PLATE
+    assert d.extra["plate_reads"] == 3

@@ -8,6 +8,7 @@ import cv2
 
 from app.lane_scan import LaneScan
 from app.plate_enhance import context_view, enhance
+from app.plate_score import view_score
 from app.plate_vote import PlateVoter
 from app.postprocess import containment, iou
 from app.quality import assess, crop_box
@@ -276,9 +277,11 @@ class FarLane:
             better = rules.fit(alt.text, alt.alts)
             if better and (not match or better.cost < match.cost):
                 match = better
+                candidates.append((alt, better))
                 weight *= 0.65
                 d.extra["enhanced"] = True
         text = match.text if match else None
+        d.extra["frame_ocr_conf"] = view_score(candidates, text)
         score = weight * (match.score if match else 1)
         self._vote(d, tid, tracking, text, native, score, crop)
 
@@ -295,7 +298,7 @@ class FarLane:
             return False
         result = voter.result()
         d.extra.update(plate_status="confirmed", plate_confirmed=True, plate_text=result.text,
-                       plate_reads=result.reads, plate_conf=round(result.share, 3), far_id=d.track_id,
+                       plate_reads=result.reads, plate_conf=round(result.share, 3), recognition_conf=result.recognition_conf, far_id=d.track_id,
                        roll_deg=round(rect[4], 1) if rect else 0, reused=True, fresh_read=False)
         return True
 
@@ -315,14 +318,14 @@ class FarLane:
         else:
             voter, originals = self.history[tid]
         # One vote per real frame. Enhanced-only strings cannot be confirmed.
-        voter.add(text, score)
+        voter.add(text, score, d.extra.get("frame_ocr_conf"))
         originals.append((native, score, crop.copy()))
         result = voter.result()
         evidence = [(s, img) for raw_text, s, img in originals if raw_text and raw_text == result.text]
         d.extra.update(
             plate_status="reading" if text else "invalid_format",
             plate_reads=result.reads,
-            plate_conf=round(result.share, 3),
+            plate_conf=round(result.share, 3), recognition_conf=result.recognition_conf,
             plate_candidate=result.text,
         )
         if tracking:

@@ -14,6 +14,25 @@ Use the Python environment and working directory of the API service. The standal
 
 For acceptance, measure the distance at the gate. Use different cars at rest and moving. Check each label against the actual vehicle and the stored image. Test a departure and replacement in the same position. Compare camera time to dashboard time separately from AI inference time. A reconnect message indicates a stream interruption, so check camera and network logs as well. A resized screenshot replay cannot measure physical range or network lag.
 
+## Live plate scores and overlays
+
+The live preview draws green text once the plate is confirmed and visually matched. It suppresses the preliminary vehicle and plate boxes while vehicle inference, tracking and event recording continue. People, animals and faces retain their overlays.
+
+The live API exposes these values in `plate`, each entry in `active_plates`, and the plate events.
+
+| Field | Meaning |
+| --- | --- |
+| `conf`, `conf_source` | Percentage string for existing dashboards. The source is `ocr` when available, otherwise `detector`. |
+| `detector_conf` | Original localisation score on a 0–1 scale. A border-only proposal has no neural score and uses zero. |
+| `recognition_conf` | OCR support on a 0–1 scale, or null when the reader does not return character scores. |
+| `agreement`, `reads` | Weighted vote share and number of matching reads. A still counts as one observation. |
+
+OCR support uses the geometric mean of character scores excluding trailing padding. Within a frame, grammar edits and disagreeing valid views reduce support. Across frames, the quality-weighted mean for the winning text is multiplied by its vote share. Visual holds never add votes. The live card can refresh while the same number is visible. The original event retains its capture-time score. In live database records `conf` stores detector confidence and `plate_conf` stores recognition confidence when available. Prior records are unchanged.
+
+A score under 90% can trigger another crop or earlier rereads. Alternate crops need agreement and share one frame vote. A score of 90% does not establish a 90% probability that every character is correct. Test against independently recorded numbers at 4–5 m and 10–12 m. Distance cannot be inferred from the score.
+
+For stream issues inspect `stream.frame_age_ms`, `stream.recovered_reads`, `stream.failed_reads` and `stream.open_failures` in the state response. A brief decode failure gets one retry on the same connection. A timed-out or repeatedly failed read triggers reconnect. `CAMERA_TIMEOUT_MS` sets the FFmpeg open and read timeout in milliseconds, default 5000. Check the original camera feed and LAN if failures recur.
+
 ## Run the offline demo
 
 On this Mac, launch `scripts/demo_distance.command` from the repository. It uses the local virtual environment, public test weights and a scaled clip. It opens the dashboard on localhost port 18768 with an isolated demo camera ID and a preselected lane. It skips face inference and replays the clip once, processing every frame. Stop it with Ctrl+C. The demo uses `output/distance-demo` and leaves the gate profile alone.
@@ -42,7 +61,7 @@ Automatic search uses the tilt of detected near plates when available. Otherwise
 
 The standard detector still searches inside vehicles. In automatic and fixed-angle tracking, standard reads below 80 source pixels wide cannot earn a vote from grammar corrections alone. The direct pass can rescue a missing vehicle or unconfirmed text. It merges overlapping proposals, associates plate positions across frames and keeps independent histories. Plain lane configurations without an angle or auto use the original tiled search with its 120-pixel width limit.
 
-The lane tries several crop margins, with a contrast, perspective and sharpening fallback. Each observed video frame contributes at most one vote. Defaults require three matching reads, 75% of the vote weight and at least two matching readings without grammar edits or the sharpening fallback. A confirmed track keeps the best matching source crop for the live event. A still requires two exact crop readings and no conflicting valid string. These decisions can still be wrong. The ordinary near-image rules remain unchanged.
+The lane tries several crop margins, with a contrast, perspective and sharpening fallback. Each observed video frame contributes at most one vote. Defaults require three matching reads, 75% of the vote weight and at least two matching readings without grammar edits or the sharpening fallback. A confirmed track keeps the best matching source crop for the live event. A still requires two exact crop readings and no conflicting valid string. These decisions can still be wrong. Large single-line live crops can be rechecked with different margins when characters are weak or incomplete.
 
 The controls in `app/data/profile.json` under `far` include the tile size, overlap, batch limit, confidence, size limits and voting thresholds. Larger areas cost more inference time. At the tile budget the algorithm covers the rectangle with larger tiles, reducing magnification. Use one tile when possible. The static ONNX model runs one tile at a time. The existing Ultralytics detector supports batches.
 

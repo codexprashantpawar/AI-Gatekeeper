@@ -12,6 +12,7 @@ class VoteResult:
     share: float        # fraction of vote mass behind `text` (0..1)
     reads: int          # how many reads agreed on `text`
     confirmed: bool
+    recognition_conf: Optional[float] = None
 
 
 class PlateVoter:
@@ -24,13 +25,13 @@ class PlateVoter:
         self._reads = deque(maxlen=int(window))
         self.announced = False
 
-    def add(self, text: Optional[str], weight: float) -> None:
+    def add(self, text: Optional[str], weight: float, recognition: Optional[float] = None) -> None:
         """text=None records a read that failed grammar validation."""
-        self._reads.append((text, float(weight)))
+        self._reads.append((text, float(weight), recognition))
 
     def result(self) -> VoteResult:
         mass, count, total = defaultdict(float), defaultdict(int), 0.0
-        for text, w in self._reads:
+        for text, w, _ in self._reads:
             if text is None:
                 total += w * self.invalid_weight
             else:
@@ -41,10 +42,20 @@ class PlateVoter:
             return VoteResult(None, 0.0, 0, False)
         best = max(mass, key=mass.get)
         share = mass[best] / total if total > 0 else 0.0
+        # Score the winning text only. Invalid and competing votes reduce
+        # its share. A visual hold contributes no new OCR evidence.
+        scored = [(w, c) for text, w, c in self._reads if text == best and c is not None]
+        weight = sum(w for w, _ in scored)
+        recognition = share * sum(w*c for w, c in scored) / weight if weight else None
         return VoteResult(best, share, count[best],
-                          count[best] >= self.min_reads and share >= self.min_share)
+                          count[best] >= self.min_reads and share >= self.min_share,
+                          round(recognition, 4) if recognition is not None else None)
 
     @property
     def stable(self) -> bool:
         r = self.result()
-        return r.confirmed and r.share >= self.stable_share
+        # Get up to three more independent reads before relying on a parked
+        # template when the text agrees but the characters are weak.
+        needs_check = (r.recognition_conf is not None and r.recognition_conf < .90
+                       and r.reads < self.min_reads + 3)
+        return r.confirmed and r.share >= self.stable_share and not needs_check

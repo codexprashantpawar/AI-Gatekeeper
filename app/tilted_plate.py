@@ -6,6 +6,7 @@ from collections import Counter
 import cv2
 import numpy as np
 
+from app.plate_score import view_score
 from app.quality import assess
 
 
@@ -59,19 +60,42 @@ def read_tilted(frame, rect, quality, read, rules, extra):
     if not ok:
         extra["plate_status"] = info["reason"]
         return None, 0, None
-    votes = Counter()
-    # Slight skew and margin changes can recover clipped first/last characters.
-    for offset, margin in [(0, 0.3), (-3, 0.5), (3, 0.5), (-6, 0.5), (6, 0.5)]:
-        view = upright(frame, rect, offset, (0.2, margin))
-        text = read(cv2.cvtColor(view, cv2.COLOR_BGR2RGB)).text
-        match = rules.fit(text)
-        if match and match.cost == 0:
-            votes[match.text] += 1
-    if votes:
-        text, count = votes.most_common(1)[0]
-        if count >= 2 and count * 2 > sum(votes.values()):
-            extra["plate_raw"] = text
-            return text, weight, crop
+    def read_views(refine):
+        candidates = []
+        for offset in (0, -3, 3, -6, 6):
+            pad = (.15, .15) if refine else (.2, .5 if offset else .3)
+            patch = upright(frame, rect, offset, pad)
+            if refine:
+                patch = cv2.resize(patch, (192, 64), interpolation=cv2.INTER_CUBIC)
+            raw = read(cv2.cvtColor(patch, cv2.COLOR_BGR2RGB))
+            match = rules.fit(raw.text)
+            if match and match.cost == 0:
+                candidates.append((raw, match))
+        return candidates
+
+    candidates = read_views(False)
+    votes = Counter(m.text for _, m in candidates)
+    text, count = votes.most_common(1)[0] if votes else (None, 0)
+    accepted = count >= 2 and count * 2 > len(candidates)
+    score = view_score(candidates, text)
+    # Try a tighter crop if the initial pass was weak or incomplete. Never
+    # resolve two conflicting valid strings just by sampling more angles.
+    if (rect[2] >= 72 and len(votes) <= 1
+            and (not accepted or (score is not None and score < .90))):
+        refined = read_views(True)
+        options = {m.text for _, m in refined}
+        required = 2 if accepted else 3
+        if len(refined) >= required and len(options | set(votes)) == 1:
+            text = refined[0][1].text
+            accepted = True
+            score = view_score(refined, text)
+            extra["refined"] = True
+        elif accepted and options - {text}:
+            score = view_score(candidates + refined, text)
+    if accepted:
+        extra["plate_raw"] = text
+        extra["frame_ocr_conf"] = score
+        return text, weight, crop
     extra["plate_status"] = "uncertain"
     return None, weight, crop
 

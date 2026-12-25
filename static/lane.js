@@ -89,7 +89,8 @@
       saved = state.zone;
       restore();
     }
-    const active = (state.active_plates || []).map(p => p.text);
+    const active = (state.active_plates || []).map(p =>
+      p.conf_source === "ocr" ? p.text + " (OCR " + p.conf + ")" : p.text);
     el("laneActive").textContent = active.length ? "In view   " + active.join("   ·   ") : "";
     const d = state.diagnostics;
     if (!d?.resolution) {

@@ -17,6 +17,7 @@ def _flag(name: str, default: str) -> bool:
 @dataclass(frozen=True)
 class Settings:
     camera_url: str = os.getenv("CAMERA_URL", "http://192.0.0.2:8080")
+    camera_timeout_ms: int = max(1000, int(os.getenv("CAMERA_TIMEOUT_MS", "5000")))
     camera_id: str = os.getenv("CAMERA_ID", "PHONE-01")
     hf_object_model: str = os.getenv("HF_OBJECT_MODEL", "PekingU/rtdetr_r50vd")
     plate_weights: str = os.getenv("PLATE_WEIGHTS", "")

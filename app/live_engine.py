@@ -16,7 +16,9 @@ from app.faces import FaceEngine, Gallery
 from app.live_preview import PreviewRate, draw, fresh_events, gray, overlay, preview
 from app.pipeline import Pipeline
 from app.plate_display import PlateDisplay
+from app.plate_score import current_plate, scores
 from app.roi import load_zone
+from app.stream_health import StreamHealth
 from app.types import Detection
 
 MAX_EVENTS = 30
@@ -36,6 +38,7 @@ class State:
         self.active_plates = []
         self.preview_fps = 0.0
         self.debug = {}
+        self.reader = None
         self.nid, self.save = 0, False
         self.src, self.cam, self.label = None, "", "CAMERA"
         self.cnt, self.scan, self.msg = {}, False, (0, "")
@@ -47,7 +50,7 @@ class State:
         ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
         if not ok:
             return
-        text = d.extra.get("text") or ""
+        text = d.extra.get("plate_text") or d.extra.get("text") or ""
         k = d.kind
         if k == "face":
             k = "known" if d.extra.get("known") else "unknown" if text == "UNKNOWN" else "face"
@@ -55,7 +58,7 @@ class State:
             self.cnt[k] = self.cnt.get(k, 0) + 1
             self.nid += 1
             ev = dict(id=self.nid, kind=d.kind, label=d.label, text=text,
-                      conf=f"{d.confidence:.0%}", time=time.strftime("%H:%M:%S"))
+                      time=time.strftime("%H:%M:%S"), **scores(d))
             self.imgs[self.nid] = buf.tobytes()
             if d.kind == "plate" and text:
                 if len(self.pending_plates) < MAX_PENDING_PLATES:
@@ -81,9 +84,9 @@ G = Gallery()
 
 def state():
     with S.lock:
-        return dict(status=S.status, plate=S.plate, active_plates=S.active_plates, events=list(S.events), scan=S.scan, msg=S.msg,
+        return dict(status=S.status, plate=current_plate(S.plate, S.active_plates), active_plates=S.active_plates, events=list(S.events), scan=S.scan, msg=S.msg,
                     pending_plates=len(S.pending_plates), plate_overflow=S.plate_overflow,
-                    zone=S.zone, diagnostics=S.debug, preview_fps=S.preview_fps, cnt=S.cnt, faces=list(dict.fromkeys(list(G.names))))
+                    zone=S.zone, diagnostics=S.debug, stream=S.reader.health.report() if S.reader else {}, preview_fps=S.preview_fps, cnt=S.cnt, faces=list(dict.fromkeys(list(G.names))))
 
 
 def get_img(k):
@@ -106,6 +109,7 @@ class Reader(threading.Thread):
         self.stop, self.ok = False, False
         self.seq = self.seen = 0
         self.sync = False
+        self.health = StreamHealth()
 
     def run(self):
         while not self.stop:
@@ -123,20 +127,24 @@ class Reader(threading.Thread):
                 while not self.stop and self.url == url:
                     time.sleep(0.1)
                 continue
-            if isinstance(url, str) and not local:
-                tmo = int(getattr(settings, "camera_timeout_ms", 5000))
+            network = isinstance(url, str) and not local
+            if network:
+                tmo = settings.camera_timeout_ms
                 cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG,
                                        [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, tmo, cv2.CAP_PROP_READ_TIMEOUT_MSEC, tmo])
             else:
                 cap = cv2.VideoCapture(url)
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             if not cap.isOpened():
+                cap.release()
+                if network:
+                    self.health.open_failures += 1
                 self.ok = False
                 time.sleep(1)
                 continue
             fps = cap.get(cv2.CAP_PROP_FPS) or 25
             while not self.stop and self.url == url:
-                ok, f = cap.read()
+                ok, f = self.health.read(cap) if network else cap.read()
                 if not ok:
                     self.ok = local
                     break
@@ -233,7 +241,7 @@ class Engine:
         url = url or (cu if cu.startswith("rtsp") or cu.isdigit() else cu.rstrip("/") + "/video")
         torch.set_num_threads(max(1, min(4, (os.cpu_count() or 4) - 2)))
         S.cam = int(url) if str(url).isdigit() else url
-        self.reader = Reader(url)
+        self.reader = S.reader = Reader(url)
         self.detector = Detector(self.reader)
         self.reader.start()
         self.detector.start()
@@ -258,6 +266,7 @@ class Engine:
                 with reader.lock:
                     reader.url, S.src = S.src, None
                     reader.frame = None
+                    reader.health = StreamHealth()
                     detector.reset_pending = True
                 S.jpg = None
                 S.label = "CAMERA" if reader.url == S.cam else Path(str(reader.url)).name.split("_", 1)[-1]

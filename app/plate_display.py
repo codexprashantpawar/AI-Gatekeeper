@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 
 import cv2
 
+from app.plate_score import scores
 from app.postprocess import iou
 from app.types import Detection
 
@@ -140,7 +141,7 @@ class PlateDisplay:
                 visible.append(d)
         self.visible = visible
         self.active = [
-            {"text": d.extra["plate_text"], "bbox": list(d.bbox)} for d in visible
+            {"text": d.extra["plate_text"], "bbox": list(d.bbox), **scores(d)} for d in visible
         ]
         # Unconfirmed candidates may be drawn, but never cover an existing number.
         others = [

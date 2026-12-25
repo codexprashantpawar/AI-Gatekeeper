@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 from app.config import settings
+from app.plate_score import character_score
 from app.types import Detection, PlateRead
 
 log = logging.getLogger("gate_ai.plate")
@@ -114,10 +115,18 @@ class PlateReader:
         except Exception:  # never let optional extras break reading
             return None
 
+    def _infer(self, source):
+        try:
+            return self.m.run(source, return_confidence=True)
+        except TypeError as exc:
+            if "return_confidence" not in str(exc):
+                raise
+            return self.m.run(source)
+
     def read_detailed(self, img) -> PlateRead:
         if img is None or img.size == 0:
             return PlateRead("")
-        return self._prediction(self.m.run(img)[0])
+        return self._prediction(self._infer(img)[0])
 
     def read_batch(self, images):
         """Keep memory bounded when a parking area fills the frame."""
@@ -125,7 +134,7 @@ class PlateReader:
         for start in range(0, len(images), 16):
             batch = images[start:start+16]
             try:
-                preds = self.m.run(batch)
+                preds = self._infer(batch)
                 if len(preds) != len(batch):
                     raise ValueError("OCR batch size mismatch")
             except Exception:
@@ -138,7 +147,8 @@ class PlateReader:
         text = getattr(pred, "plate", pred)
         text = text if isinstance(text, str) else str(text)
         text = text.rstrip("_ ")
-        return PlateRead(text, self._alts(pred, text), getattr(pred, "region", None))
+        return PlateRead(text, self._alts(pred, text), getattr(pred, "region", None),
+                         character_score(getattr(pred, "char_probs", None), text))
 
     def read(self, img) -> str:          # backward compatible
         return self.read_detailed(img).text

@@ -23,7 +23,9 @@ from app.faces import FaceEngine, Gallery
 from app.live_preview import PreviewRate, draw, fresh_events, gray, overlay, preview
 from app.pipeline import Pipeline
 from app.plate_display import PlateDisplay
+from app.plate_score import current_plate, scores
 from app.roi import load_zone, save_zone
+from app.stream_health import StreamHealth
 from app.types import Detection
 
 INFER_W = 640
@@ -186,7 +188,7 @@ async function save(){await fetch("/save",{method:"POST"});toast("Evidence saved
 function draw(){const q=$("q").value.trim().toLowerCase();
  const l=evs.filter(e=>!q||((e.text||e.label)+" "+e.kind).toLowerCase().includes(q));
  $("ev").innerHTML=l.length?l.map(e=>{const u=e.text==="UNKNOWN";
-  return `<div class="flex gap-3 p-2 rounded-lg bg-surface-container-low ${u?"border-l-4 border-amber-500":e.kind==="plate"?"border-l-4 border-secondary":""}"><img src="/img/${e.id}" alt="" class="w-16 h-12 rounded-lg object-cover bg-black shrink-0"><div class="min-w-0 flex-1"><div class="flex justify-between gap-2"><b class="truncate text-label-lg text-primary">${esc((e.text||e.label).toUpperCase())}</b><span class="text-code-sm text-on-surface-variant">${e.time}</span></div><div class="text-body-sm text-on-surface-variant">${e.kind} &middot; ${e.conf}</div></div></div>`;}).join(""):'<div class="text-body-sm text-outline">no detections</div>';}
+  return `<div class="flex gap-3 p-2 rounded-lg bg-surface-container-low ${u?"border-l-4 border-amber-500":e.kind==="plate"?"border-l-4 border-secondary":""}"><img src="/img/${e.id}" alt="" class="w-16 h-12 rounded-lg object-cover bg-black shrink-0"><div class="min-w-0 flex-1"><div class="flex justify-between gap-2"><b class="truncate text-label-lg text-primary">${esc((e.text||e.label).toUpperCase())}</b><span class="text-code-sm text-on-surface-variant">${e.time}</span></div><div class="text-body-sm text-on-surface-variant">${e.kind} &middot; ${e.conf_source==="ocr"?"OCR ":""}${e.conf}</div></div></div>`;}).join(""):'<div class="text-body-sm text-outline">no detections</div>';}
 async function tick(){
  try{
   const s=await (await fetch("/api/state")).json(),c=s.cnt||{},a=c.unknown||0,off=/disconnected/.test(s.status);
@@ -203,7 +205,13 @@ async function tick(){
   if(s.msg[0]!==lm){lm=s.msg[0];$("fm").textContent=s.msg[1];}
   if(s.plate&&s.plate.id!==lp){lp=s.plate.id;
    $("pi").src="/img/plate?"+lp;$("pi").classList.remove("hidden");
-   $("pt").textContent=s.plate.text||"UNREAD";$("pm").textContent=s.plate.time+" // conf "+s.plate.conf;}
+   $("pt").textContent=s.plate.text||"UNREAD";}
+  if(s.plate){
+    const p=s.plate;
+    $("pm").textContent=p.time+(p.conf_source==="ocr"?
+      " // OCR "+p.conf+" · "+p.reads+(p.reads===1?" read":" reads")+" · detector "+Math.round(100*p.detector_conf)+"%":
+      " // detector "+p.conf);
+  }
   if(!s.plate&&lp!==-1){lp=-1;$("pi").classList.add("hidden");$("pt").textContent="-- -- ----";$("pm").textContent="no plate yet";}
   const top=s.events.length?s.events[0].id:-1;
   if(top!==last){last=top;evs=s.events;draw();}
@@ -253,7 +261,7 @@ class State:
         ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
         if not ok:
             return
-        text = d.extra.get("text") or ""
+        text = d.extra.get("plate_text") or d.extra.get("text") or ""
         k = d.kind
         if k == "face":
             k = "known" if d.extra.get("known") else "unknown" if text == "UNKNOWN" else "face"
@@ -261,7 +269,7 @@ class State:
             self.cnt[k] = self.cnt.get(k, 0) + 1
             self.nid += 1
             ev = dict(id=self.nid, kind=d.kind, label=d.label, text=text,
-                      conf=f"{d.confidence:.0%}", time=time.strftime("%H:%M:%S"))
+                      time=time.strftime("%H:%M:%S"), **scores(d))
             self.imgs[self.nid] = buf.tobytes()
             self.events.insert(0, ev)
             for old in self.events[MAX_EVENTS:]:
@@ -293,8 +301,12 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # Browsers cancel an in-flight JPEG when the page is reloaded.
+            self.close_connection = True
 
     def do_GET(self):
         p = self.path.split("?")[0]
@@ -302,8 +314,8 @@ class H(BaseHTTPRequestHandler):
             self.send(PAGE.encode(), "text/html; charset=utf-8")
         elif p == "/api/state":
             with S.lock:
-                body = json.dumps(dict(status=S.status, plate=S.plate, active_plates=S.active_plates, events=list(S.events), scan=S.scan, msg=S.msg,
-                                       no_faces=S.no_faces, zone=S.zone, diagnostics=S.debug, preview_fps=S.preview_fps, cnt=S.cnt, faces=list(dict.fromkeys(list(G.names)))))
+                body = json.dumps(dict(status=S.status, plate=current_plate(S.plate, S.active_plates), active_plates=S.active_plates, events=list(S.events), scan=S.scan, msg=S.msg,
+                                       no_faces=S.no_faces, zone=S.zone, diagnostics=S.debug, stream=S.reader.health.report() if S.reader else {}, preview_fps=S.preview_fps, cnt=S.cnt, faces=list(dict.fromkeys(list(G.names)))))
             self.send(body.encode(), "application/json")
         elif p.startswith("/img/"):
             k = p[5:]
@@ -402,6 +414,7 @@ class Reader(threading.Thread):
         self.stop, self.ok = False, False
         self.seq = self.seen = 0
         self.sync = False
+        self.health = StreamHealth()
         self.replay_all = False
         self.published = -1
         self.clip_frame = 0
@@ -423,14 +436,18 @@ class Reader(threading.Thread):
                 while not self.stop and self.url == url:
                     time.sleep(0.1)
                 continue
-            if isinstance(url, str) and not local:
-                tmo = int(getattr(settings, "camera_timeout_ms", 5000))
+            network = isinstance(url, str) and not local
+            if network:
+                tmo = settings.camera_timeout_ms
                 cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG,
                                        [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, tmo, cv2.CAP_PROP_READ_TIMEOUT_MSEC, tmo])
             else:
                 cap = cv2.VideoCapture(url)
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             if not cap.isOpened():
+                cap.release()
+                if network:
+                    self.health.open_failures += 1
                 self.ok = False
                 time.sleep(1)
                 continue
@@ -438,7 +455,7 @@ class Reader(threading.Thread):
             if self.replay_all and local:
                 self.clip_frame, self.clip_fps = 0, fps if fps > 0 else 25
             while not self.stop and self.url == url:
-                ok, f = cap.read()
+                ok, f = self.health.read(cap) if network else cap.read()
                 if not ok:
                     self.ok = local  # a file just ended: play it again
                     break
@@ -576,6 +593,7 @@ def main():
                 with reader.lock:
                     reader.url, S.src = S.src, None
                     reader.frame = None
+                    reader.health = StreamHealth()
                     detector.reset_pending = True
                 S.jpg = None
                 S.label = "CAMERA" if reader.url == S.cam else Path(reader.url).name.split("_", 1)[-1]

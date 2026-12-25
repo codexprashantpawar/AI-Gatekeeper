@@ -276,8 +276,11 @@ def _store(db, cam, ev, image=None):
             return
         veh = db.scalar(select(Vehicle).where(Vehicle.plate == plate, Vehicle.deleted_at.is_(None))) if plate else None
         status, atype, msg = vehicle_verdict(plate, veh)
+        # Preserve detector confidence independently of the plate reader.
+        reader_conf = ev.get("recognition_conf")
         d = VehDet(camera_id=cam.id, at=at, vtype=label if label in _VT else "car", plate=plate,
-                   plate_conf=conf if plate else None, conf=conf, vehicle_id=veh.id if veh else None,
+                   plate_conf=(reader_conf if reader_conf is not None else conf) if plate else None,
+                   conf=ev.get("detector_conf", conf), vehicle_id=veh.id if veh else None,
                    status=status, snapshot=_write(ev, b) if b else None)
         db.add(d)
         db.flush()
