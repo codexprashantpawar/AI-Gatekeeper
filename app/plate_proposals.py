@@ -19,7 +19,18 @@ def border_hits(frame, cfg):
     if min(r - x, b - y) < cfg["min_height"]:
         return
     gray = cv2.cvtColor(frame[y:b, x:r], cv2.COLOR_BGR2GRAY)
-    binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)[1]
+    otsu, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    yield from _single_borders(gray, binary, cfg, x, y)
+    if cfg.get("bright_borders"):
+        # A dark vehicle body may merge into the plate at the global threshold.
+        high = cv2.minMaxLoc(gray)[1]
+        for fraction in cfg["bright_borders"]:
+            level = otsu + fraction * (high - otsu)
+            binary = cv2.threshold(gray, level, 255, cv2.THRESH_BINARY)[1]
+            yield from _single_borders(gray, binary, cfg, x, y)
+
+
+def _single_borders(gray, binary, cfg, x, y):
     contours = cv2.findContours(binary, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0]
     for c in contours:
         if cv2.contourArea(c) < cfg["min_width"] * cfg["min_height"] * 0.75:
@@ -48,7 +59,7 @@ def border_hits(frame, cfg):
             continue
         # Count dark runs across several scan lines. Reject windows and blank signs.
         runs = np.count_nonzero(np.diff(band > 0, axis=1), axis=1) / 2
-        if not 7 <= np.median(runs) <= 23:
+        if not cfg.get("min_strokes", 7) <= np.median(runs) <= 23:
             continue
         l, t, dw, dh = cv2.boundingRect(c)
         box = (x + l, y + t, x + l + dw, y + t + dh)

@@ -42,6 +42,35 @@
     }
   },
 
+  "motion": {
+    "_comment": "Live moving-plate search. Travel and speed bounds are in observed plate widths, independent of camera distance.",
+    "enabled": true,
+    "window_s": 1.0,
+    "motion_width": 640,
+    "min_change": 22,
+    "min_strokes": 4,
+    "ocr_margins": [[0.15, 0.15], [0.08, 0.08]],
+    "context_margins": [[0.14, 0.15], [0.20, 0.03]],
+    "extra_margin": [0.24, 0.09],
+    "wide_aspect": 4.0,
+    "bright_borders": [0.22, 0.5],
+    "work_budget_ms": 65,
+    "burst_frames": 2,
+    "burst_age_ms": 250,
+    "max_blur_px": 12,
+    "blur_evidence": 0.36,
+    "noise_ratio": 0.05,
+    "max_pending": 64,
+    "neural_fallback": true,
+    "min_pixels": 8,
+    "padding": 0.35,
+    "max_regions": 6,
+    "max_candidates": 12,
+    "min_travel": 0.15,
+    "max_scale": 2.0,
+    "widths_per_second": 140
+  },
+
   "far": {
     "enabled": false,
     "auto_live": true,
@@ -180,6 +209,16 @@
           "segments": [
             {"kind": "alpha", "min": 2, "max": 2, "region": true},
             {"kind": "digit", "min": 2, "max": 2},
+            {"kind": "alpha", "min": 1, "max": 3},
+            {"kind": "digit", "min": 4, "max": 4}
+          ]
+        },
+        {
+          "name": "IN_single_digit_zone",
+          "max_edit_cost": 0,
+          "segments": [
+            {"kind": "literal", "value": "DL"},
+            {"kind": "digit", "min": 1, "max": 1},
             {"kind": "alpha", "min": 1, "max": 3},
             {"kind": "digit", "min": 4, "max": 4}
           ]

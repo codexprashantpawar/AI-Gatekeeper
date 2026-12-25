@@ -113,7 +113,7 @@ class PlateRules:
         for tpl in self.templates:
             for lens in _splits(tpl["segments"], len(s)):
                 r = self._score_split(s, a, tpl, lens)
-                if r is None or r[0] > self.max_cost:
+                if r is None or r[0] > min(self.max_cost, tpl.get("max_edit_cost", self.max_cost)):
                     continue
                 if best is None or r[0] < best.cost:
                     best = PlateMatch(r[1], r[0], tpl["name"], 0.0)

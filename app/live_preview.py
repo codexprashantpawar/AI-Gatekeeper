@@ -115,10 +115,15 @@ def draw(view, detections, sx, sy, *, show_score=False):
 
 def fresh_events(observed, active, frame, last, now, cooldown, still):
     """Cooldown follows the number across grid cells while it remains in view."""
-    for plate in active:
-        key = ("plate", plate["text"])
+    # Refresh only continuously visible registrations. A first frame after
+    # departure must not overwrite the last-seen time before checking cooldown.
+    previous = last.get(("visible_plates",), set())
+    current = {plate["text"] for plate in active}
+    for text in previous & current:
+        key = ("plate", text)
         if key in last:
             last[key] = now
+    last[("visible_plates",)] = current
     h, w = frame.shape[:2]
     for index, d in enumerate(observed):
         if d.kind == "plate":

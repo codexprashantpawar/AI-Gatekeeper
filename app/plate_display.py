@@ -53,8 +53,11 @@ class _Label:
         ):
             return self.detection.bbox
         margin = max(5, min(80, round(max(h, w) * 0.45)))
-        l, t = max(0, x - margin), max(0, y - margin)
-        area = frame[t : y + h + margin, l : x + w + margin]
+        # A live preview can be several captures ahead of the OCR source.
+        # Search along the observed direction, but draw only on a pixel match.
+        dx, dy = self.detection.extra.get("motion_step", (0, 0))
+        l, t = max(0, x - margin + min(0, 3*dx)), max(0, y - margin + min(0, 3*dy))
+        area = frame[t : y + h + margin + max(0, 3*dy), l : x + w + margin + max(0, 3*dx)]
         if area.shape[0] < h or area.shape[1] < w:
             return None
         gray = cv2.cvtColor(area, cv2.COLOR_BGR2GRAY)
@@ -93,7 +96,7 @@ class PlateDisplay:
         self.active = []
         return list(self.visible)
 
-    def update(self, frame, projected, observed, source, result_id, now):
+    def update(self, frame, projected, observed, source, result_id, now, moving=()):
         if self.shape != frame.shape:
             self.labels.clear()
             self.shape = frame.shape
@@ -119,6 +122,12 @@ class PlateDisplay:
                 if patch is not None and patch.std() >= 5:
                     self.labels[text] = _Label(d, patch, _context(source, d.bbox))
                 confirmed[text] = d
+
+        for passage in moving:
+            d = passage.detection
+            text = d.extra["plate_text"]
+            confirmed.pop(text, None)
+            self.labels[text] = _Label(d, passage.patch, None)
 
         visible = []
         for text, label in list(self.labels.items()):

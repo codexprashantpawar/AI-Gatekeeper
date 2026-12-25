@@ -14,6 +14,7 @@ from app.config import load_profile, settings
 from app.evidence import crop, save_event
 from app.faces import FaceEngine, Gallery
 from app.live_preview import PreviewRate, draw, fresh_events, gray, overlay, preview
+from app.motion_scan import MotionWorker
 from app.pipeline import Pipeline
 from app.plate_display import PlateDisplay
 from app.plate_score import current_plate, scores
@@ -107,6 +108,7 @@ class Reader(threading.Thread):
         self.url = int(url) if str(url).isdigit() else url
         self.frame, self.lock = None, threading.Lock()
         self.stop, self.ok = False, False
+        self.motion = None
         self.seq = self.seen = 0
         self.sync = False
         self.health = StreamHealth()
@@ -146,6 +148,8 @@ class Reader(threading.Thread):
             while not self.stop and self.url == url:
                 ok, f = self.health.read(cap) if network else cap.read()
                 if not ok:
+                    if self.motion:
+                        self.motion.clear()
                     self.ok = local
                     break
                 with self.lock:
@@ -153,7 +157,9 @@ class Reader(threading.Thread):
                         break
                     self.frame = f
                     self.seq += 1
-                self.ok = True
+                    self.ok = True
+                    if self.motion and not local:
+                        self.motion.offer(f, self.seq)
                 if local:
                     t = time.time()
                     while self.seen < self.seq and not self.stop and self.url == url and time.time() - t < 15:
@@ -181,6 +187,10 @@ class Detector(threading.Thread):
         self.out, self.ms = ([], None, 0, {}, None), 0
 
     def run(self):
+        motion = MotionWorker(self.pipe, S, self.reader)
+        if motion.options["enabled"] and self.pipe.reader is not None and self.pipe.cfg.tracking_enabled:
+            self.reader.motion = motion
+            motion.start()
         while not self.stop:
             with self.reader.lock:
                 seq = self.reader.seq
@@ -266,6 +276,8 @@ class Engine:
                 with reader.lock:
                     reader.url, S.src = S.src, None
                     reader.frame = None
+                    if reader.motion:
+                        reader.motion.clear()
                     reader.health = StreamHealth()
                     detector.reset_pending = True
                 S.jpg = None
@@ -287,7 +299,8 @@ class Engine:
                 continue
             result = detector.out
             keyframe = (seq, result[2], reader.ok)
-            if keyframe == rendered and not S.save:
+            moving = reader.motion.drain() if reader.motion else []
+            if keyframe == rendered and not S.save and not moving:
                 time.sleep(0.008)
                 continue
             rendered = keyframe
@@ -296,7 +309,7 @@ class Engine:
             dets = overlay(observed, ref, t0, frame, not reader.sync)
             online = reader.ok or reader.sync
             if online:
-                dets = display.update(frame, dets, observed, source_frame, t0, time.monotonic())
+                dets = display.update(frame, dets, observed, source_frame, t0, time.monotonic(), moving)
                 active = display.active
             else:
                 # A stream outage freezes the last image. Keep visual references,
@@ -315,7 +328,16 @@ class Engine:
                 cv2.putText(view, "RECONNECTING - LAST FRAME", (10, 24),
                             cv2.FONT_HERSHEY_SIMPLEX, .65, (255, 255, 255), 2)
             events = observed if online and t0 != announced else []
+            main_count = len(events)
+            if moving and online:
+                events = events + [item.detection for item in moving]
+            if reader.motion and not reader.sync:
+                S.debug = {**S.debug, "motion": reader.motion.stats}
             for index, d in fresh_events(events, active, frame, last, now, settings.cooldown_seconds, still):
+                if index >= main_count:
+                    # Evidence comes from the capture, even after the vehicle exits.
+                    S.add(d, moving[index - main_count].evidence)
+                    continue
                 picture = best.get(index)
                 if picture is None:
                     picture = crop(source_frame, d.bbox, 0.35 if d.kind == "face" else 0.1)
