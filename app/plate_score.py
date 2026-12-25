@@ -36,6 +36,7 @@ def scores(d):
         return {"conf": f"{d.confidence:.0%}"}
     recognition = d.extra.get("recognition_conf")
     return {
+        **({"vehicle_type": d.extra["vehicle_type"]} if d.extra.get("vehicle_type") else {}),
         "conf": f"{recognition if recognition is not None else d.confidence:.0%}",
         "conf_source": "ocr" if recognition is not None else "detector",
         "detector_conf": float(d.confidence),

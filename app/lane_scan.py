@@ -2,7 +2,7 @@
 
 from statistics import median
 
-from app.plate_proposals import border_hits
+from app.plate_proposals import border_hits, stacked_hits
 from app.tilted_plate import rotated_hits
 
 
@@ -64,14 +64,16 @@ class LaneScan:
         else:
             count = 0
         if self.cfg.get("auto"):
-            if hits or detail:
+            if any(not d.extra.get("compact") for d in hits + detail):
                 self.angle, self.misses = angle, 0
             else:
                 self.misses += 1
                 if self.misses >= 5:
                     self.angle = self.focus = None
         borders = list(border_hits(frame, cfg)) if self.cfg.get("auto") else []
+        stacked = list(stacked_hits(frame, cfg))
         stats = {
+            "stacked_proposals": len(stacked),
             "border_proposals": len(borders),
             "tiles": 1 + count,
             "detail_tiles": count,
@@ -80,4 +82,4 @@ class LaneScan:
             "auto": bool(self.cfg.get("auto")),
             "raw": len(hits) + len(detail),
         }
-        return hits + detail + borders, stats
+        return hits + detail + borders + stacked, stats

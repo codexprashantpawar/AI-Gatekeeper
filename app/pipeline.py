@@ -11,7 +11,7 @@ import time
 
 import cv2
 
-from app.config import DEFAULT_PROFILE, load_profile, settings
+from app.config import default_profile, load_profile, settings
 from app.far_detection import FarLane
 from app.plate_enhance import context_view
 from app.plate_rules import PlateRules
@@ -20,10 +20,12 @@ from app.plate_vote import PlateVoter
 from app.postprocess import _area, nms, suppress
 from app.quality import assess, crop_box
 from app.roi import load_zone, validate_zone
+from app.stacked_plate import compact_crop, read_stacked, stacked_options
 from app.tiling import detect_tiled
 from app.tilted_plate import read_tilted, tilted_border
 from app.tracker import IoUTracker
 from app.types import PlateRead
+from app.vehicle_types import vehicle_labels, vehicle_type
 
 log = logging.getLogger("gate_ai.pipeline")
 _UNSET = object()
@@ -41,12 +43,17 @@ class Pipeline:
         self.profile = profile or load_profile(self.cfg.profile_path)
         self.det_cfg = self.profile["detector"]
         self.pp = self.profile["plate"]
+        self.stacked = stacked_options(self.pp)
+        self.vehicle_labels = vehicle_labels(self.det_cfg)
         floor = min([self.det_cfg["default_conf"], *self.det_cfg["class_conf"].values()])
 
         if objects is None:
             from app.detectors.hf_objects import HFObjectDetector, YoloObjectDetector
             m = self.cfg.hf_object_model
-            objects = YoloObjectDetector(m, floor) if m.endswith(".pt") else HFObjectDetector(m, floor, fp16=self.cfg.hf_fp16)
+            if m.endswith(".pt"):
+                objects = YoloObjectDetector(m, floor, vehicle_labels=self.vehicle_labels)
+            else:
+                objects = HFObjectDetector(m, floor, fp16=self.cfg.hf_fp16, vehicle_labels=self.vehicle_labels)
         if plates is None:
             from app.detectors.plate import PlateDetector
             if str(self.cfg.plate_weights).lower().endswith(".onnx"):
@@ -84,7 +91,7 @@ class Pipeline:
     def _reset_lane(self):
         self.far = None
         if self.zone["enabled"]:
-            config = {**load_profile(DEFAULT_PROFILE)["far"], **self.profile.get("far", {}), **self.zone}
+            config = {**default_profile()["far"], **self.profile.get("far", {}), **self.zone}
             self.far = FarLane(config, self.pp)
         self.diagnostics = {}
 
@@ -172,6 +179,8 @@ class Pipeline:
             "lane": lane, "timings": tm, "fast_live": fast, "ocr_available": self.reader is not None,
             "plates": [{"zone": d.extra.get("zone", "standard"),
                         "roll_deg": d.extra.get("roll_deg"),
+                        "layout": d.extra.get("layout"), "row_split": d.extra.get("row_split"),
+                        "vehicle_type": d.extra.get("vehicle_type"),
                         "size": [round(d.bbox[2]-d.bbox[0]), round(d.bbox[3]-d.bbox[1])],
                         "detector_conf": round(d.confidence, 4),
                         "recognition_conf": d.extra.get("recognition_conf"),
@@ -201,11 +210,13 @@ class Pipeline:
 
     def _detect_plates(self, frame, objs):
         pp = self.pp
-        vehicles = [d for d in objs if d.kind == "vehicle" and d.label != "bicycle"]
+        vehicles = [d for d in objs if d.kind == "vehicle"]
         cands = []
         if pp["search_in_crops"]:
             searchable = [v for v in vehicles
-                          if v.bbox[2] - v.bbox[0] >= pp["min_vehicle_px"]]
+                          if v.bbox[2] - v.bbox[0] >= pp["min_vehicle_px"]
+                          or (v.bbox[2] - v.bbox[0] >= pp["quality"]["min_width"]
+                              and v.bbox[3] - v.bbox[1] >= pp["min_vehicle_px"])]
             found = self.plates.detect_in_boxes(
                 frame, [v.bbox for v in searchable],
                 pad=pp["vehicle_pad"], imgsz=pp["crop_imgsz"])
@@ -233,6 +244,7 @@ class Pipeline:
             if inside:
                 i, v = min(inside, key=lambda iv: _area(iv[1].bbox))
                 p.linked_vehicle = i
+                p.extra["vehicle_type"] = vehicle_type(v.label, self.vehicle_labels)
                 if v.track_id is not None:
                     p.extra["vehicle_track_id"] = v.track_id
 
@@ -292,6 +304,15 @@ class Pipeline:
                     d.extra["plate_status"] = "reading"
                     observed_text = text
                     self._upright[(d.track_id, text)] = upright
+                if weight:
+                    voter.add(text, weight, d.extra.get("frame_ocr_conf"))
+            elif (stacked := compact_crop(frame, d.bbox, options=self.stacked)) is not None:
+                crop, split = stacked
+                text, weight = read_stacked(crop, pp["quality"], self._read_once, self.rules,
+                                            d.extra, getattr(self.reader, "read_batch", None), self.stacked, split=split)
+                if text:
+                    observed_text = text
+                    self._upright[(d.track_id, text)] = crop
                 if weight:
                     voter.add(text, weight, d.extra.get("frame_ocr_conf"))
             else:

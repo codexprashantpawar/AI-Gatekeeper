@@ -7,7 +7,7 @@ Utc = Annotated[datetime, PlainSerializer(lambda d: d.isoformat() + "Z", return_
 Email = Annotated[str, Field(pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$", max_length=256)]
 Role = Literal["Admin", "Operator", "Viewer"]
 Access = Literal["Allowed", "Blocked"]
-VType = Literal["car", "truck", "bus", "motorcycle", "bicycle"]
+VType = Literal["car", "truck", "bus", "motorcycle", "bicycle", "three_wheeler", "unknown"]
 T = TypeVar("T")
 
 

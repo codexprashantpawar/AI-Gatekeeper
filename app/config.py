@@ -1,7 +1,9 @@
 import json
 import os
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+
 from dotenv import load_dotenv
 
 # load_dotenv() 
@@ -48,7 +50,13 @@ def load_profile(path=None) -> dict:
         return json.load(f)
 
 
-# COCO class names the HF object model emits
+@lru_cache(maxsize=1)
+def default_profile():
+    """Read-only fallback for profiles saved before new options were added."""
+    return load_profile(DEFAULT_PROFILE)
+
+
+# Retain the original public class list for callers importing it directly.
 VEHICLE_CLASSES = {"car", "motorcycle", "motorbike", "bus", "truck", "bicycle"}
 ANIMAL_CLASSES = {"bird", "cat", "dog", "horse", "sheep", "cow",
                   "elephant", "bear", "zebra", "giraffe"}

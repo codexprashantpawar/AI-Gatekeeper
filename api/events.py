@@ -20,6 +20,7 @@ from api.rules import face_verdict, norm_plate, vehicle_verdict
 from api.settings import cfg
 from app import live_engine as le
 from app.config import load_profile
+from app.vehicle_types import vehicle_labels, vehicle_type
 
 r = APIRouter(tags=["events"])
 
@@ -187,7 +188,7 @@ def resolve(aid: int, u: User = Depends(need("Operator")), db: DB = Depends(get_
 # ---- live engine -> database
 _log = logging.getLogger("uvicorn.error")
 _ANIMALS = {"dog", "cat", "cow", "horse", "sheep", "bird", "elephant", "bear", "zebra", "giraffe", "monkey"}
-_VT = {"car", "truck", "bus", "motorcycle", "bicycle"}
+
 _halt = threading.Event()
 
 
@@ -255,7 +256,8 @@ def _seen(db, model, hit, q, b, ev):
 
 
 def _store(db, cam, ev, image=None):
-    sc = load_profile()["storage"]
+    profile = load_profile()
+    sc = profile["storage"]
     kind, label, text = ev["kind"], (ev.get("label") or "").lower(), ev.get("text") or ""
     conf, at, t = _pct(ev["conf"]), now(), time.time()
     b = image if image is not None else le.get_img(str(ev["id"]))
@@ -267,7 +269,8 @@ def _store(db, cam, ev, image=None):
         plate = norm_plate(text) if kind == "plate" else None
         if kind == "plate" and not plate:
             return
-        if kind == "vehicle" and label not in _VT:
+        detected_type = vehicle_type(ev.get("vehicle_type") or label, vehicle_labels(profile["detector"]))
+        if kind == "vehicle" and not detected_type:
             return
         tag = "plate" if plate else "veh"
         hit = next((v for k, v in _cache.items() if k[0] == cam.id and k[1] == tag and t - v["t"] < sc["plate_s"]
@@ -278,7 +281,7 @@ def _store(db, cam, ev, image=None):
         status, atype, msg = vehicle_verdict(plate, veh)
         # Preserve detector confidence independently of the plate reader.
         reader_conf = ev.get("recognition_conf")
-        d = VehDet(camera_id=cam.id, at=at, vtype=label if label in _VT else "car", plate=plate,
+        d = VehDet(camera_id=cam.id, at=at, vtype=detected_type or (veh.vtype if veh else None) or "unknown", plate=plate,
                    plate_conf=(reader_conf if reader_conf is not None else conf) if plate else None,
                    conf=ev.get("detector_conf", conf), vehicle_id=veh.id if veh else None,
                    status=status, snapshot=_write(ev, b) if b else None)

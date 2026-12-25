@@ -11,15 +11,15 @@ import torch
 from PIL import Image
 from transformers import AutoImageProcessor, AutoModelForObjectDetection
 
-# from app.config import ANIMAL_CLASSES, PERSON_CLASSES, VEHICLE_CLASSES
-from app.config import ANIMAL_CLASSES, PERSON_CLASSES, VEHICLE_CLASSES, settings
+from app.config import ANIMAL_CLASSES, PERSON_CLASSES, settings
 from app.types import Detection
+from app.vehicle_types import vehicle_type
 
 log = logging.getLogger("gate_ai.objects")
 
 
-def _kind(name):
-    if name in VEHICLE_CLASSES:
+def _kind(name, labels=None):
+    if vehicle_type(name, labels):
         return "vehicle"
     if name in ANIMAL_CLASSES:
         return "animal"
@@ -29,7 +29,8 @@ def _kind(name):
 
 
 class HFObjectDetector:
-    def __init__(self, model_id: str, conf: float, fp16: bool = False):
+    def __init__(self, model_id: str, conf: float, fp16: bool = False, vehicle_labels=None):
+        self.vehicle_labels = vehicle_labels
         self.conf = conf
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.fp16 = bool(fp16) and self.device == "cuda"
@@ -64,14 +65,15 @@ class HFObjectDetector:
         dets = []
         for score, label, box in zip(scores, labels, boxes):
             name = self.id2label[int(label)]
-            kind = _kind(name)
+            kind = _kind(name, self.vehicle_labels)
             if kind:
                 dets.append(Detection(kind, name, float(score), tuple(float(v) for v in box)))
         return dets
 
 
 class YoloObjectDetector:
-    def __init__(self, weights: str, conf: float):
+    def __init__(self, weights: str, conf: float, vehicle_labels=None):
+        self.vehicle_labels = vehicle_labels
         from ultralytics import YOLO
         self.m, self.conf = YOLO(weights), conf
 
@@ -80,7 +82,7 @@ class YoloObjectDetector:
         dets = []
         for b in r.boxes:
             name = r.names[int(b.cls)]
-            kind = _kind(name)
+            kind = _kind(name, self.vehicle_labels)
             if kind:
                 dets.append(Detection(kind, name, float(b.conf), tuple(float(v) for v in b.xyxy[0])))
         return dets

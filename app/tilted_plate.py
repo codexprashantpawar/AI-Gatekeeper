@@ -6,6 +6,7 @@ from collections import Counter
 import cv2
 import numpy as np
 
+from app.config import default_profile
 from app.plate_score import view_score
 from app.quality import assess
 
@@ -116,10 +117,11 @@ def rotated_hits(frame, detector, cfg):
     hits = detector.detect_in_boxes(
         tile, [(0, 0, side, side)], pad=0, imgsz=side, conf=cfg["confidence"]
     )
+    compact_aspect = cfg.get("two_row_max_aspect", default_profile()["plate"]["two_row_max_aspect"])
     for hit in hits:
         l, t, right, bottom = hit.bbox
         width, height = (right - l) / scale, (bottom - t) / scale
-        if height <= 0 or not 2 <= width / height <= 8:
+        if height <= 0 or not 1 <= width / height <= 8:
             continue
         cx, cy = inv @ [(l + right) / 2, (t + bottom) / 2, 1]
         cx, cy = float(cx + x), float(cy + y)
@@ -128,4 +130,6 @@ def rotated_hits(frame, detector, cfg):
             continue
         hit.bbox = (max(x, cx - dx), max(y, cy - dy), min(r, cx + dx), min(b, cy + dy))
         hit.extra = {"zone": "far", "rotated_rect": (cx, cy, width, height, angle)}
+        if width < compact_aspect * height:
+            hit.extra["compact"] = True
         yield hit

@@ -501,3 +501,94 @@ def test_live_plate_scores_keep_detector_and_recognition_separate(c, monkeypatch
         row = db.query(VehDet).one()
         assert row.conf == pytest.approx(.77)
         assert row.plate_conf == pytest.approx(.9456)
+
+
+@pytest.mark.skipif(os.getenv("RUN_DISTANCE_REPLAY") != "1", reason="requires local plate and OCR weights")
+@pytest.mark.parametrize("plate_width", [188, 68])
+def test_mixed_vehicle_plates_through_display_and_database(c, monkeypatch, tmp_path, plate_width):
+    """Real plate detector and OCR. Only the vehicle labels and boxes are fixtures."""
+    from dataclasses import replace
+    from pathlib import Path
+
+    import cv2
+    from api import events
+    from api.models import VehDet
+    from app.config import settings
+    from app.live_preview import fresh_events
+    from app.pipeline import Pipeline
+    from app.plate_display import PlateDisplay
+    from app.types import Detection
+
+    cases = [
+        ("scooter", "motorcycle", "GJ05", "AB1234", 0),
+        ("auto rickshaw", "three_wheeler", "MH12", "CD4567", -12),
+        ("10-wheeler", "truck", "KA03EF", "4567", 15),
+        ("motorcycle", "motorcycle", "MH14A", "P5879", 32),
+        (None, "unknown", "GJ05AB", "5678", -35),
+        ("car", "car", "GJ05AB6543", "", 0),
+    ]
+    image = np.full((720, 1280, 3), 55, np.uint8)
+    vehicles, expected = [], {}
+    for i, (label, kind, upper, lower, angle) in enumerate(cases):
+        row, col = divmod(i, 3)
+        y, x = row * 320, col * 400
+        if label:
+            vehicles.append((label, (x + 16, y + 10, x + 384, y + 310)))
+        expected[upper + lower] = kind
+        tile = image[y:y+320, x:x+400]
+        if lower:
+            color = (24, 210, 250) if i in (1, 3) else (245,)*3
+            cv2.rectangle(tile, (106, 108), (294, 212), color, -1)
+            for text, baseline in [(upper, 146), (lower, 196)]:
+                w = cv2.getTextSize(text, 0, 1.32, 3)[0][0]
+                cv2.putText(tile, text, (200-w//2, baseline), 0, 1.32, (10,)*3, 3, cv2.LINE_AA)
+            rotation = cv2.getRotationMatrix2D((200, 160), -angle, 1)
+            tile[:] = cv2.warpAffine(tile, rotation, (400, 320), borderValue=(55,)*3)
+        else:
+            cv2.rectangle(tile, (113, 139), (287, 181), (244,)*3, -1)
+            cv2.putText(tile, upper, (123, 170), 0, .77, (15,)*3, 2, cv2.LINE_AA)
+
+    if plate_width != 188:
+        # The OCR still operates on source pixels, even when the vehicle is
+        # small compared with the full Matrix camera frame.
+        scale = plate_width / 188
+        small = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        image = np.full((1944, 2592, 3), 55, np.uint8)
+        top, left = 800, 1000
+        image[top:top+small.shape[0], left:left+small.shape[1]] = small
+        vehicles = [(label, tuple(round(a*scale) + offset for a, offset in
+                                  zip(box, (left, top, left, top)))) for label, box in vehicles]
+
+    class Vehicles:
+        def detect(self, frame):
+            return [Detection("vehicle", name, .95, box) for name, box in vehicles]
+
+    monkeypatch.setenv("OCR_DEVICE", "cpu")
+    monkeypatch.setattr(events, "_cache", {})
+    monkeypatch.setattr(events.cfg, "media_dir", str(tmp_path))
+    state = events.le.State()
+    monkeypatch.setattr(events.le, "S", state)
+    config = replace(settings, output_dir=tmp_path, plate_weights="models/far.onnx")
+    pipeline = Pipeline(objects=Vehicles(), cfg=config)
+    pipeline.set_zone({"enabled": True, "auto": True, "roi": [0, 0, 1, 1]})
+    display, last = PlateDisplay(), {}
+    for i in range(5):
+        ds = pipeline.analyse(image, tracking=True, live=True)
+        for d in ds:
+            if d.kind == "plate":
+                d.extra["text"] = d.extra.get("plate_text")
+        display.update(image, ds, ds, image, i, i)
+        for _, d in fresh_events(ds, display.active, image, last, i, 10, False):
+            if d.kind == "plate":
+                state.add(d, pipeline.best_plate(d))
+        if i < 2:
+            assert not display.active
+        else:
+            assert {v["text"] for v in display.active} == set(expected)
+    assert len(state.pending_plates) == len(expected)
+    with Session() as db:
+        events._drain_live(db, db.get(Camera, 1), 0)
+        records = db.query(VehDet).all()
+        assert len(records) == len(expected)
+        assert {v.plate: v.vtype for v in records} == expected
+        assert all(Path(v.snapshot).is_file() for v in records)

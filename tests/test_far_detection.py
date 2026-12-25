@@ -296,3 +296,22 @@ def test_motion_tracker_gates_distance_and_size():
     for _ in range(4):
         _, dead = t.update([])
     assert set(dead) >= {e.track_id}
+
+
+def test_parked_conflict_needs_matching_rechecks_before_it_can_vote():
+    wrong = "GJ05AB1284"
+    p = make()
+    for _ in range(4):
+        reads = iter([NUMBER, wrong, wrong, NUMBER, wrong])
+        p.reader.read = lambda img, reads=reads: next(reads)
+        d, = plates(p)
+        assert d.extra["plate_status"] == "uncertain"
+        assert d.extra["plate_reads"] == 0
+        assert not d.extra["plate_confirmed"]
+    p.reset()
+    for frame in range(3):
+        reads = iter([NUMBER, wrong, wrong, NUMBER, NUMBER])
+        p.reader.read = lambda img, reads=reads: next(reads)
+        d, = plates(p)
+        assert d.extra["plate_reads"] == frame + 1
+    assert d.extra["plate_text"] == NUMBER

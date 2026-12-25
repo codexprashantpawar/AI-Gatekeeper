@@ -8,10 +8,12 @@ import cv2
 
 from app.lane_scan import LaneScan
 from app.plate_enhance import context_view, enhance
+from app.plate_proposals import stacked_hits
 from app.plate_score import view_score
 from app.plate_vote import PlateVoter
 from app.postprocess import containment, iou
 from app.quality import assess, crop_box
+from app.stacked_plate import compact_crop, read_stacked, stacked_options
 from app.tiling import tile_grid
 from app.tilted_plate import read_tilted, tilted_border, upright
 
@@ -115,7 +117,8 @@ class MotionTracker:
 
 class FarLane:
     def __init__(self, config, plate_cfg):
-        self.cfg = config
+        self.stacked = stacked_options(plate_cfg)
+        self.cfg = {**config, "stacked": self.stacked, "two_row_max_aspect": plate_cfg["two_row_max_aspect"]}
         self.pp = plate_cfg
         self.quality = dict(
             plate_cfg["quality"], min_width=config["min_width"], min_height=config["min_height"]
@@ -127,7 +130,7 @@ class FarLane:
         self.stats = {}
         self.frame_no = 0
 
-        self.scan = LaneScan(config) if "roll_deg" in config or config.get("auto") else None
+        self.scan = LaneScan(self.cfg) if "roll_deg" in config or config.get("auto") else None
 
     def detect(self, frame, detector, near=(), tracking=True):
         cfg = self.cfg
@@ -151,13 +154,28 @@ class FarLane:
                     continue
                 p.extra = {"zone": "far"}
                 hits.append(p)
+        # A manually saved ROI may have neither auto nor a roll angle.
+        hits.extend(d for d in stacked_hits(frame, cfg) if d.extra["rotated_rect"][2] <= cfg["max_width"])
         return self._dedup(hits)
 
     def _dedup(self, hits):
         kept = []
-        for p in sorted(hits, key=lambda a: -a.confidence):
-            if not any(same_plate(p.bbox, k.bbox) for k in kept):
+        # Compact detections also occur on small fragments of a long plate.
+        # Keep the full line in that case and preserve the detector score when
+        # both sources describe the same two-row plate.
+        for p in sorted(hits, key=lambda a: (bool(a.extra.get("compact")), -a.confidence)):
+            match = next((k for k in kept if same_plate(p.bbox, k.bbox)), None)
+            if match is None:
                 kept.append(p)
+            elif (p.extra.get("layout") == "two_row" and "layout" not in match.extra
+                  and iou(match.bbox, p.bbox) >= .35):
+                # Refine the neural box with the measured plate angle.
+                match.bbox = p.bbox
+                match.extra.update(layout="two_row", rotated_rect=p.extra["rotated_rect"])
+            elif (p.extra.get("compact") and match.extra.get("layout") == "two_row"
+                  and iou(match.bbox, p.bbox) >= .35):
+                match.confidence = max(match.confidence, p.confidence)
+                match.extra.pop("border_only", None)
         self.stats["candidates"] = len(kept)
         return kept
 
@@ -192,7 +210,7 @@ class FarLane:
             if ocr is None:
                 d.extra["plate_status"] = "ocr_unavailable"
             else:
-                self.read(frame, d, tid, tracking, ocr, rules, single_row, batch)
+                self.read(frame, d, tid, tracking, ocr, rules, single_row, batch, batch_read)
             prepared.append((d, overlap))
 
         if batch:
@@ -213,11 +231,26 @@ class FarLane:
             out.append(d)
         return out
 
-    def read(self, frame, d, tid, tracking, ocr, rules, single_row=None, batch=None):
+    def read(self, frame, d, tid, tracking, ocr, rules, single_row=None, batch=None, batch_read=None):
         cfg = self.cfg
         rect = d.extra.get("rotated_rect")
-        if rect and rect[4]:
-            rect = tilted_border(frame, d.bbox) or rect
+        tilted = tilted_border(frame, d.bbox) if rect and (rect[4] or rect[2] < self.pp["two_row_max_aspect"] * rect[3]) else None
+        if tilted is None and (stacked := compact_crop(frame, d.bbox, rect, self.stacked)) is not None:
+            crop, split = stacked
+            d.extra.update(layout="two_row", row_split=round(split, 3), roll_deg=round(rect[4], 1) if rect else 0)
+            if tracking and self._reuse_stationary(frame, d, tid, rect, crop):
+                return
+            text, weight = read_stacked(
+                crop, self.quality, single_row or ocr, rules, d.extra, batch_read, self.stacked, split=split
+            )
+            if weight and (tracking or text):
+                status = d.extra.get("plate_status")
+                self._vote(d, tid, tracking, text, text, weight, crop)
+                if not text and not d.extra["plate_confirmed"]:
+                    d.extra["plate_status"] = status
+            return
+        if tilted or (rect and rect[4]):
+            rect = tilted or rect
             # A stationary, already-confirmed plate needs no fresh vote until the
             # periodic reread. Compare the actual characters, not box overlap.
             if tracking and self._reuse_stationary(frame, d, tid, rect):
@@ -257,6 +290,25 @@ class FarLane:
                 candidates.append((raw, m))
                 if tracking and len(candidates) == 2 and candidates[0][1].text == m.text:
                     break
+        exact_texts = {m.text for _, m in candidates if not m.cost}
+        if tracking and cfg["enhance"] and len(exact_texts) > 1:
+            # Two plausible numbers from one small crop can repeat unchanged
+            # while parked. Require the original pixels at another scale and a
+            # contrast-normalised view to support the same native reading.
+            scale = max(1, round(self.quality["norm_width"] / crop.shape[1]))
+            enlarged = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+            retries = []
+            for view in (cv2.cvtColor(enlarged, cv2.COLOR_BGR2RGB), enhance(crop, scale)):
+                retry = ocr(view)
+                fit = rules.fit(retry.text, retry.alts)
+                if fit and not fit.cost and fit.text in exact_texts:
+                    retries.append((retry, fit))
+            if len(retries) != 2 or retries[0][1].text != retries[1][1].text:
+                self._vote(d, tid, tracking, None, None, weight, crop)
+                if not d.extra["plate_confirmed"]:
+                    d.extra["plate_status"] = "uncertain"
+                return
+            candidates.extend(retries)
         match = None
         if candidates:
             support = Counter(m.text for _, m in candidates)
