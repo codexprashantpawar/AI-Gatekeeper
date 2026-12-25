@@ -29,6 +29,12 @@ def validate_zone(value):
     zone = {"enabled": value["enabled"], "roi": roi}
     if "roll_deg" in value:
         zone["roll_deg"] = angle
+    if type(value.get("auto", False)) is not bool:
+        raise ValueError("auto must be a boolean")
+    if value.get("auto"):
+        if "roll_deg" in value:
+            raise ValueError("Use auto or a fixed angle")
+        zone["auto"] = True
     return zone
 
 
@@ -37,11 +43,13 @@ def zone_path(cfg=settings):
     return Path(cfg.output_dir) / "zones" / (key + ".json")
 
 
-def load_zone(profile, cfg=settings):
+def load_zone(profile, cfg=settings, *, live=False):
     default = validate_zone(profile.get("far", {"enabled": False, "roi": [0, 0, 1, 1]}))
     angle = getattr(cfg, "plate_roll_deg", 0)
     if angle:
         default = validate_zone({"enabled": True, "roi": [0, 0, 1, 1], "roll_deg": angle})
+    elif live and not default["enabled"] and profile.get("far", {}).get("auto_live"):
+        default = {"enabled": True, "roi": [0, 0, 1, 1], "auto": True}
     path = zone_path(cfg)
     try:
         return validate_zone(json.loads(path.read_text(encoding="utf-8")))

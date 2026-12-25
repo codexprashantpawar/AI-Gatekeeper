@@ -1,4 +1,5 @@
 """Live camera engine used by the API (no web server here)."""
+import logging
 import os
 import threading
 import time
@@ -19,6 +20,7 @@ from app.roi import load_zone
 from app.types import Detection
 
 MAX_EVENTS = 30
+MAX_PENDING_PLATES = 4096
 IMG = {".jpg", ".jpeg", ".png", ".bmp"}
 
 
@@ -27,7 +29,10 @@ class State:
         self.lock = threading.Lock()
         self.jpg, self.status = None, "starting"
         self.events, self.imgs, self.plate = [], {}, None
-        self.zone = load_zone(load_profile())
+        # The dashboard is a short history, not the persistence queue.
+        self.pending_plates = {}
+        self.plate_overflow = 0
+        self.zone = load_zone(load_profile(), live=True)
         self.active_plates = []
         self.preview_fps = 0.0
         self.debug = {}
@@ -52,6 +57,12 @@ class State:
             ev = dict(id=self.nid, kind=d.kind, label=d.label, text=text,
                       conf=f"{d.confidence:.0%}", time=time.strftime("%H:%M:%S"))
             self.imgs[self.nid] = buf.tobytes()
+            if d.kind == "plate" and text:
+                if len(self.pending_plates) < MAX_PENDING_PLATES:
+                    self.pending_plates[self.nid] = (ev, self.imgs[self.nid])
+                else:
+                    self.plate_overflow += 1
+                    logging.getLogger(__name__).error("Plate storage queue full at event %d", self.nid)
             if d.extra.get("emb") is not None:
                 self.embs[self.nid] = d.extra["emb"]
             self.events.insert(0, ev)
@@ -71,6 +82,7 @@ G = Gallery()
 def state():
     with S.lock:
         return dict(status=S.status, plate=S.plate, active_plates=S.active_plates, events=list(S.events), scan=S.scan, msg=S.msg,
+                    pending_plates=len(S.pending_plates), plate_overflow=S.plate_overflow,
                     zone=S.zone, diagnostics=S.debug, preview_fps=S.preview_fps, cnt=S.cnt, faces=list(dict.fromkeys(list(G.names))))
 
 
@@ -141,6 +153,8 @@ class Reader(threading.Thread):
                     for _ in range(int((time.time() - t) * fps)):
                         cap.grab()
             cap.release()
+            if not local and not self.ok:
+                time.sleep(0.25)
 
     def get(self):
         with self.lock:
@@ -271,12 +285,15 @@ class Engine:
             observed, ref, t0, best, source_frame = result
             h, w = frame.shape[:2]
             dets = overlay(observed, ref, t0, frame, not reader.sync)
-            if reader.ok or reader.sync:
+            online = reader.ok or reader.sync
+            if online:
                 dets = display.update(frame, dets, observed, source_frame, t0, time.monotonic())
-                S.active_plates = display.active
+                active = display.active
             else:
-                display = PlateDisplay()
-                S.active_plates, dets = [], []
+                # A stream outage freezes the last image. Keep visual references,
+                # never count the frozen frame or report live vehicles from it.
+                dets = display.frozen()
+                active = []
                 detector.reset_pending = True
                 detector.out = ([], None, 0, {}, None)
             view, sx, sy = preview(frame, not reader.sync)
@@ -284,22 +301,25 @@ class Engine:
             draw(view, dets, sx, sy, show_score=False)
             still = reader.sync and Path(str(reader.url)).suffix.lower() in IMG
             # Never crop an old detection out of the new preview.
-            events = observed if t0 != announced else []
-            for index, d in fresh_events(events, S.active_plates, frame, last, now, settings.cooldown_seconds, still):
+            if not online:
+                cv2.rectangle(view, (0, 0), (view.shape[1], 34), (15, 45, 150), -1)
+                cv2.putText(view, "RECONNECTING - LAST FRAME", (10, 24),
+                            cv2.FONT_HERSHEY_SIMPLEX, .65, (255, 255, 255), 2)
+            events = observed if online and t0 != announced else []
+            for index, d in fresh_events(events, active, frame, last, now, settings.cooldown_seconds, still):
                 picture = best.get(index)
                 if picture is None:
                     picture = crop(source_frame, d.bbox, 0.35 if d.kind == "face" else 0.1)
                 S.add(d, picture)
             announced = t0
-            if not reader.ok:
+            if not online:
+                S.save = False
                 st = "camera disconnected - reconnecting"
             elif frame[::16, ::16].mean() < 15:
                 st = "image too dark / camera covered"
             else:
                 st = f"{S.label} {w}x{h} | AI: {detector.ms} ms/frame | detections: {len(dets)}"
             ok, buf = cv2.imencode(".jpg", view, [cv2.IMWRITE_JPEG_QUALITY, 80 if not reader.sync else 90])
-            if ok:
-                S.jpg, S.scan = buf.tobytes(), False
             if S.debug.get("ocr_available") is False:
                 st += " | OCR unavailable"
             rate.tick(seq)
@@ -308,8 +328,11 @@ class Engine:
                 st += f" | preview: {S.preview_fps} fps"
             else:
                 S.preview_fps = 0.0
-            S.status = st
-            if S.save:
+            with S.lock:
+                if ok:
+                    S.jpg, S.scan = buf.tobytes(), False
+                S.status, S.active_plates = st, active
+            if S.save and online:
                 _, folder = save_event(frame, dets, settings.camera_id)
                 print("saved", folder)
                 S.save = False

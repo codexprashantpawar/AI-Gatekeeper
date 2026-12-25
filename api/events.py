@@ -254,11 +254,11 @@ def _seen(db, model, hit, q, b, ev):
     return True
 
 
-def _store(db, cam, ev):
+def _store(db, cam, ev, image=None):
     sc = load_profile()["storage"]
     kind, label, text = ev["kind"], (ev.get("label") or "").lower(), ev.get("text") or ""
     conf, at, t = _pct(ev["conf"]), now(), time.time()
-    b = le.get_img(str(ev["id"]))
+    b = image if image is not None else le.get_img(str(ev["id"]))
     q = _sharp(b)
     for k in [k for k, v in _cache.items() if t - v["t"] > 3600]:
         del _cache[k]
@@ -283,7 +283,10 @@ def _store(db, cam, ev):
         db.flush()
         if plate:
             raise_alert(db, cam.id, atype, msg, at, veh=d.id, same=VehDet.plate == plate)
-        _cache[(cam.id, tag, plate or label)] = dict(t=t, det=d.id, q=q)
+        key, entry = (cam.id, tag, plate or label), dict(t=t, det=d.id, q=q)
+        db.commit()
+        _cache[key] = entry
+        return
     elif kind == "animal" or (kind not in ("face", "plate", "vehicle", "person") and label in _ANIMALS):
         key = (cam.id, "animal", label)
         hit = _cache.get(key)
@@ -324,6 +327,22 @@ def _store(db, cam, ev):
     db.commit()
 
 
+def _drain_live(db, cam, last_id):
+    """Acknowledge each plate only once storage succeeds, even across UI eviction."""
+    state = le.S
+    with state.lock:
+        batch = {e["id"]: (e, None) for e in state.events
+                 if e["id"] > last_id and e["kind"] != "plate"}
+        batch.update(state.pending_plates)
+    for event_id, (event, image) in sorted(batch.items()):
+        _store(db, cam, event, image)
+        if image is not None:
+            with state.lock:
+                state.pending_plates.pop(event_id, None)
+        last_id = max(last_id, event_id)
+    return last_id
+
+
 def _bridge_loop():
     last_id, last_sync, last_beat = 0, 0.0, 0.0
     while not _halt.is_set():
@@ -337,11 +356,8 @@ def _bridge_loop():
                     cam.last_seen = now()
                     db.commit()
                     last_beat = time.time()
-                for ev in sorted((e for e in le.state()["events"] if e["id"] > last_id), key=lambda e: e["id"]):
-                    if not cam:
-                        break
-                    _store(db, cam, ev)
-                    last_id = ev["id"]
+                if cam:
+                    last_id = _drain_live(db, cam, last_id)
         except Exception:
             _log.exception("bridge error")
         _halt.wait(1.0)

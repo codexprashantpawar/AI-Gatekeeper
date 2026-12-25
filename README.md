@@ -10,7 +10,7 @@ The system processes camera input, performs object and license plate detection, 
 
 ## Distant plate detection
 
-The existing vehicle-first pipeline remains the default. Run `python -m scripts.live_view`, then use **Distant plates → Draw lane** over the approaching traffic in the camera frame. Click **Save lane**. To revert, uncheck **Enable** and save. Only select the part of the image where small plates appear. Mark the distance on the road before selecting the corresponding image area.
+The live API and viewer use the vehicle detector plus automatic full-frame plate search with the packaged profile. Previously saved camera settings take priority. Run `python -m scripts.configure_lane --auto` in the API environment and restart the service to replace an old rectangle or fixed angle. In `python -m scripts.live_view`, choose **Distant plates → Enable → Auto tilt → Save lane**. Use **Draw lane** only when the rectangle includes every vehicle of interest. Clear **Enable** and save to disable the extra search.
 
 See [setup, validation and measured limitations](docs/distant-plates.md) for the offline demo, per-camera settings and video comparison commands.
 

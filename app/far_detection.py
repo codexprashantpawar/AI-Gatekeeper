@@ -6,12 +6,13 @@ from dataclasses import replace
 
 import cv2
 
+from app.lane_scan import LaneScan
 from app.plate_enhance import context_view, enhance
 from app.plate_vote import PlateVoter
 from app.postprocess import containment, iou
 from app.quality import assess, crop_box
 from app.tiling import tile_grid
-from app.tilted_plate import read_tilted, rotated_hits, tilted_border, upright
+from app.tilted_plate import read_tilted, tilted_border, upright
 
 
 def lane_tiles(shape, cfg):
@@ -98,7 +99,7 @@ class MotionTracker:
         for di, d in enumerate(dets):
             if di not in used_d:
                 tid, self._next = self._next, self._next + 1
-                self._tracks[tid] = dict(box=tuple(float(v) for v in d.bbox), v=(0.0, 0.0), misses=0, hits=1)
+                self._tracks[tid] = {"box": tuple(float(v) for v in d.bbox), "v": (0.0, 0.0), "misses": 0, "hits": 1}
                 out.append((tid, d))
         dead = [tid for tid, t in self._tracks.items() if t["misses"] > self.max_age]
         for tid in dead:
@@ -125,13 +126,14 @@ class FarLane:
         self.stats = {}
         self.frame_no = 0
 
-    def detect(self, frame, detector):
+        self.scan = LaneScan(config) if "roll_deg" in config or config.get("auto") else None
+
+    def detect(self, frame, detector, near=(), tracking=True):
         cfg = self.cfg
-        if "roll_deg" in cfg:
-            hits = list(rotated_hits(frame, detector, cfg))
-            self.stats = {"tiles": 1, "raw": len(hits), "candidates": len(hits), "roll_deg": cfg["roll_deg"]}
-            return hits
         tiles = lane_tiles(frame.shape, cfg)
+        if self.scan:
+            hits, self.stats = self.scan.scan(frame, detector, tiles, near, tracking)
+            return self._dedup(hits)
         self.stats = {"tiles": len(tiles), "raw": 0, "candidates": 0}
         hits = []
         batch = cfg["batch_size"]
@@ -148,6 +150,9 @@ class FarLane:
                     continue
                 p.extra = {"zone": "far"}
                 hits.append(p)
+        return self._dedup(hits)
+
+    def _dedup(self, hits):
         kept = []
         for p in sorted(hits, key=lambda a: -a.confidence):
             if not any(same_plate(p.bbox, k.bbox) for k in kept):
@@ -155,12 +160,12 @@ class FarLane:
         self.stats["candidates"] = len(kept)
         return kept
 
-    def analyse(self, frame, detector, near, tracking, ocr, rules, large_plates):
+    def analyse(self, frame, detector, near, tracking, ocr, rules, large_plates, single_row=None, batch_read=None):
         self.frame_no += 1
         hits = [
             p
-            for p in self.detect(frame, detector)
-            if "roll_deg" in self.cfg or not any(same_plate(p.bbox, bbox) for bbox in large_plates)
+            for p in self.detect(frame, detector, near, tracking)
+            if self.scan or not any(same_plate(p.bbox, bbox) for bbox in large_plates)
         ]
         if tracking:
             hits, dead = self.tracker.update(hits)
@@ -169,12 +174,14 @@ class FarLane:
                 self.best.pop(-tid, None)
         else:
             self.best.clear()
-        out = []
+        out, prepared = [], []
+        batch = [] if batch_read and tracking and self.scan and len(hits) >= 8 else None
         for d in hits:
-            overlap = next((p for p in near if p.kind == "plate" and same_plate(d.bbox, p.bbox)), None)
+            overlap = next((p for p in near if p.kind == "plate"
+                            and not p.extra.get("coasting") and same_plate(d.bbox, p.bbox)), None)
             if overlap and (
                 overlap.extra.get("plate_confirmed")
-                or ("roll_deg" not in self.cfg and overlap.bbox[2] - overlap.bbox[0] > self.cfg["max_width"])
+                or (not self.scan and overlap.bbox[2] - overlap.bbox[0] > self.cfg["max_width"])
             ):
                 continue
             tid = d.track_id
@@ -184,7 +191,18 @@ class FarLane:
             if ocr is None:
                 d.extra["plate_status"] = "ocr_unavailable"
             else:
-                self.read(frame, d, tid, tracking, ocr, rules)
+                self.read(frame, d, tid, tracking, ocr, rules, single_row, batch)
+            prepared.append((d, overlap))
+
+        if batch:
+            # The first two context views have identical dimensions and are
+            # always read. Retry the original crop only for unresolved plates.
+            images = [cv2.cvtColor(v, cv2.COLOR_BGR2RGB) for *_, views in batch for v in views[:2]]
+            reads = batch_read(images)
+            for i, (d, tid, weight, views) in enumerate(batch):
+                self._read_views(d, tid, tracking, ocr, rules, weight, views, reads[2*i:2*i+2])
+
+        for d, overlap in prepared:
             if overlap:
                 # Preserve vehicle association and track identity if a small crop was rejected.
                 if d.extra["plate_confirmed"] or overlap.extra.get("plate_status") in ("too_small", "blurry"):
@@ -194,7 +212,7 @@ class FarLane:
             out.append(d)
         return out
 
-    def read(self, frame, d, tid, tracking, ocr, rules):
+    def read(self, frame, d, tid, tracking, ocr, rules, single_row=None, batch=None):
         cfg = self.cfg
         rect = d.extra.get("rotated_rect")
         if rect and rect[4]:
@@ -203,12 +221,14 @@ class FarLane:
             # periodic reread. Compare the actual characters, not box overlap.
             if tracking and self._reuse_stationary(frame, d, tid, rect):
                 return
-            text, weight, crop = read_tilted(frame, rect, self.quality, ocr, rules, d.extra)
+            text, weight, crop = read_tilted(frame, rect, self.quality, single_row or ocr, rules, d.extra)
             if crop is None or (not tracking and not text):
                 return
             self._vote(d, tid, tracking, text, text, weight, crop)
             return
         crop = crop_box(frame, d.bbox, self.pp["ocr_pad"])
+        if tracking and self.scan and self._reuse_stationary(frame, d, tid, None, crop):
+            return
         ok, weight, info = assess(crop, self.quality)
         d.extra["quality"] = info
         if not ok:
@@ -219,11 +239,18 @@ class FarLane:
         views = [crop]
         if cfg["enhance"] and crop.shape[1] / crop.shape[0] >= self.pp["two_row_max_aspect"]:
             views = [context_view(frame, d.bbox, 0.20, 0.03), context_view(frame, d.bbox, 0.14, 0.15), crop]
+            if batch is not None:
+                batch.append((d, tid, weight, views))
+                return
         if not tracking and len(views) == 1:
-            views.append(crop_box(frame, d.bbox, 0.02))
+            views.insert(0, crop_box(frame, d.bbox, 0.02))
+        self._read_views(d, tid, tracking, ocr, rules, weight, views)
+
+    def _read_views(self, d, tid, tracking, ocr, rules, weight, views, reads=()):
+        cfg, crop = self.cfg, views[-1]
         candidates = []
-        for view in views:
-            raw = ocr(cv2.cvtColor(view, cv2.COLOR_BGR2RGB))
+        for i, view in enumerate(views):
+            raw = reads[i] if i < len(reads) else ocr(cv2.cvtColor(view, cv2.COLOR_BGR2RGB))
             m = rules.fit(raw.text, raw.alts)
             if m:
                 candidates.append((raw, m))
@@ -255,20 +282,21 @@ class FarLane:
         score = weight * (match.score if match else 1)
         self._vote(d, tid, tracking, text, native, score, crop)
 
-    def _reuse_stationary(self, frame, d, tid, rect):
+    def _reuse_stationary(self, frame, d, tid, rect, current=None):
         previous = self.best.get(d.track_id)
         if previous is None or self.frame_no % self.pp["voting"]["reread_every"] == 0:
             return False
         voter, _ = self.history[tid]
         if not voter.stable:
             return False
-        current = upright(frame, rect, pad=(0, 0))
+        if current is None:
+            current = upright(frame, rect, pad=(0, 0))
         if previous.shape != current.shape or cv2.absdiff(current, previous).mean() > 2:
             return False
         result = voter.result()
         d.extra.update(plate_status="confirmed", plate_confirmed=True, plate_text=result.text,
                        plate_reads=result.reads, plate_conf=round(result.share, 3), far_id=d.track_id,
-                       roll_deg=round(rect[4], 1), reused=True, fresh_read=False)
+                       roll_deg=round(rect[4], 1) if rect else 0, reused=True, fresh_read=False)
         return True
 
     def _vote(self, d, tid, tracking, text, native, score, crop):

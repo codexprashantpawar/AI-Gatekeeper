@@ -66,6 +66,7 @@ class PreviewRate:
 
 
 def draw(view, detections, sx, sy, *, show_score=False):
+    crowded = sum(bool(d.extra.get("plate_confirmed")) for d in detections) > 8
     for d in detections:
         x1, y1, x2, y2 = (
             round(a * scale) for a, scale in zip(d.bbox, (sx, sy, sx, sy))
@@ -88,14 +89,19 @@ def draw(view, detections, sx, sy, *, show_score=False):
         text = (
             d.extra.get("text") or ("number plate" if d.kind == "plate" else d.label)
         ).upper()
-        if show_score:
+        if crowded and d.kind == "plate" and not d.extra.get("plate_confirmed"):
+            continue
+        if show_score and not crowded and not d.extra.get("border_only"):
             text += f" {d.confidence:.0%}"
         font = cv2.FONT_HERSHEY_SIMPLEX
-        (tw, th), _ = cv2.getTextSize(text, font, 0.6, 1)
+        scale = 0.34 if crowded else 0.6
+        (tw, th), _ = cv2.getTextSize(text, font, scale, 1)
+        if crowded:
+            x1 = (x1 + x2 - tw - 10) // 2
         x1 = max(0, min(x1, view.shape[1] - tw - 10))
         y0 = max(th + 12, y1)
         cv2.rectangle(view, (x1, y0 - th - 12), (x1 + tw + 10, y0), color, -1)
-        cv2.putText(view, text, (x1 + 5, y0 - 6), font, 0.6, (0, 0, 0), 1)
+        cv2.putText(view, text, (x1 + 5, y0 - 6), font, scale, (0, 0, 0), 1, cv2.LINE_AA)
 
 
 def fresh_events(observed, active, frame, last, now, cooldown, still):

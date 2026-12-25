@@ -16,10 +16,23 @@ def _patch(frame, box):
     return cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
 
 
+def _context(frame, box):
+    """Use the bumper around the plate to check a noisy stationary match."""
+    x, y, r, b = box
+    dx, dy = (r - x) * 0.5, (b - y) * 0.75
+    patch = _patch(frame, (x - dx, y - dy, r + dx, b + dy))
+    return (
+        cv2.resize(patch, (64, 40), interpolation=cv2.INTER_AREA)
+        if patch is not None
+        else None
+    )
+
+
 @dataclass
 class _Label:
     detection: Detection
     patch: object
+    context: object
     missing_since: float | None = None
 
     def locate(self, frame):
@@ -28,6 +41,16 @@ class _Label:
             return None
         h, w = self.patch.shape
         x, y = (round(a) for a in self.detection.bbox[:2])
+        # Parked cars usually haven't moved. Avoid a search over the full
+        # neighbourhood for every plate on every high-resolution frame.
+        original_x, original_y = x, y
+        current = _patch(frame, (x, y, x + w, y + h))
+        if (
+            current is not None
+            and current.shape == self.patch.shape
+            and cv2.norm(current, self.patch, cv2.NORM_L1) <= h * w * 2
+        ):
+            return self.detection.bbox
         margin = max(5, min(80, round(max(h, w) * 0.45)))
         l, t = max(0, x - margin), max(0, y - margin)
         area = frame[t : y + h + margin, l : x + w + margin]
@@ -37,9 +60,22 @@ class _Label:
         _, score, _, (u, v) = cv2.minMaxLoc(
             cv2.matchTemplate(gray, self.patch, cv2.TM_CCOEFF_NORMED)
         )
-        if score < 0.86:
-            return None
         x, y = l + u, t + v
+        if score < 0.86:
+            if (
+                score < 0.68
+                or self.context is None
+                or abs(x - original_x) > 5
+                or abs(y - original_y) > 5
+            ):
+                return None
+            context = _context(frame, (x, y, x + w, y + h))
+            if (
+                context is None
+                or cv2.matchTemplate(context, self.context, cv2.TM_CCOEFF_NORMED)[0, 0]
+                < 0.94
+            ):
+                return None
         return (x, y, x + w, y + h)
 
 
@@ -49,6 +85,12 @@ class PlateDisplay:
         self.last_result = None
         self.active = []
         self.shape = None
+        self.visible = []
+
+    def frozen(self):
+        """Render last-known labels only on a clearly marked disconnected image."""
+        self.active = []
+        return list(self.visible)
 
     def update(self, frame, projected, observed, source, result_id, now):
         if self.shape != frame.shape:
@@ -74,7 +116,7 @@ class PlateDisplay:
                         del self.labels[old]
                 patch = _patch(source, d.bbox)
                 if patch is not None and patch.std() >= 5:
-                    self.labels[text] = _Label(d, patch)
+                    self.labels[text] = _Label(d, patch, _context(source, d.bbox))
                 confirmed[text] = d
 
         visible = []
@@ -96,6 +138,7 @@ class PlateDisplay:
         for text, d in confirmed.items():
             if text not in self.labels and source is frame:
                 visible.append(d)
+        self.visible = visible
         self.active = [
             {"text": d.extra["plate_text"], "bbox": list(d.bbox)} for d in visible
         ]

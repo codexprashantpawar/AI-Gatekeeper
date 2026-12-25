@@ -57,7 +57,11 @@ class PlateDetector:
         if not crops:
             return []
         out = []
-        results = self.model(crops, conf=self.conf if conf is None else conf, imgsz=imgsz, verbose=False)
+        # Bound peak tensor memory for crowded views. Preserve source indices
+        # across batches so every plate remains linked to the right vehicle.
+        results = (result for start in range(0, len(crops), 8)
+                   for result in self.model(crops[start:start+8], conf=self.conf if conf is None else conf,
+                                            imgsz=imgsz, verbose=False))
         for r, (ox, oy), i in zip(results, origins, src):
             out += self._dets(r, ox, oy, {"src_box": i})
         return out
@@ -113,7 +117,24 @@ class PlateReader:
     def read_detailed(self, img) -> PlateRead:
         if img is None or img.size == 0:
             return PlateRead("")
-        pred = self.m.run(img)[0]
+        return self._prediction(self.m.run(img)[0])
+
+    def read_batch(self, images):
+        """Keep memory bounded when a parking area fills the frame."""
+        result = []
+        for start in range(0, len(images), 16):
+            batch = images[start:start+16]
+            try:
+                preds = self.m.run(batch)
+                if len(preds) != len(batch):
+                    raise ValueError("OCR batch size mismatch")
+            except Exception:
+                # Some deployed OCR runtimes only support one image.
+                return [self.read_detailed(img) for img in images]
+            result.extend(self._prediction(p) for p in preds)
+        return result
+
+    def _prediction(self, pred):
         text = getattr(pred, "plate", pred)
         text = text if isinstance(text, str) else str(text)
         text = text.rstrip("_ ")

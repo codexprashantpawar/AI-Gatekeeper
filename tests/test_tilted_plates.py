@@ -143,3 +143,39 @@ def test_preview_never_modifies_ai_or_recounts_frames():
     dets = [Detection("plate", "plate", 0.9, (0, 0, 100, 50))]
     assert not overlay(dets, None, time.time() - 6, frame, True)
     assert overlay(dets, None, 0, frame, False) == dets
+
+
+def test_auto_live_defaults_and_overrides(tmp_path):
+    cfg = replace(settings, output_dir=tmp_path, plate_roll_deg=0)
+    profile = load_profile()
+    assert not load_zone(profile, cfg)["enabled"]
+    assert load_zone(profile, cfg, live=True) == {"enabled": True, "roi": [0, 0, 1, 1], "auto": True}
+    disabled = save_zone({"enabled": False, "roi": [0, 0, 1, 1]}, cfg)
+    assert load_zone(profile, cfg, live=True) == disabled
+    for invalid in ({"auto": 1}, {"auto": True, "roll_deg": 0}):
+        with pytest.raises(ValueError):
+            validate_zone({**disabled, **invalid})
+
+
+def test_auto_tilt_recovers_tile_only_plate_without_starving_other_tiles(monkeypatch):
+    from app import lane_scan
+    from app.far_detection import lane_tiles
+
+    config = dict(load_profile()["far"], enabled=True, auto=True, roi=[0, 0, 1, 1])
+    scan = lane_scan.LaneScan(config)
+    image = np.zeros((1944, 2592, 3), np.uint8)
+    tiles = lane_tiles(image.shape, config)
+    seen = set()
+    target = tiles[2]
+
+    def local_hits(frame, detector, cfg):
+        region = tuple(round(a*n) for a, n in zip(cfg["roi"], (2592, 1944, 2592, 1944)))
+        seen.add(region)
+        if region == target and cfg["roll_deg"] == 20:
+            yield Detection("plate", "plate", .9, (200, 250, 290, 282))
+
+    monkeypatch.setattr(lane_scan, "rotated_hits", local_hits)
+    results = [scan.scan(image, None, tiles, [], True) for _ in range(4)]
+    assert [len(hits) for hits, _ in results] == [0, 1, 1, 1]
+    assert all(stats["tiles"] <= 4 for _, stats in results)
+    assert set(tiles) <= seen

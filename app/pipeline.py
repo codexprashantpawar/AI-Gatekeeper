@@ -113,7 +113,7 @@ class Pipeline:
 
         t = time.perf_counter()
         fast = live and (self._slow_live or getattr(self.cfg, "live_fast", False) or
-                         bool(self.zone["enabled"] and "roll_deg" in self.zone))
+                         bool(self.zone["enabled"] and ("roll_deg" in self.zone or self.zone.get("auto"))))
         objs = self._detect_objects(frame, tracking, fast)
         self.last_objs = objs
         tm["objects_ms"] = self._ms(t)
@@ -150,7 +150,8 @@ class Pipeline:
             t = time.perf_counter()
             try:
                 hits = self.far.analyse(frame, self.plates, dets, tracking,
-                                        self._ocr if self.reader is not None else None, self.rules, large_plates)
+                                        self._ocr if self.reader is not None else None, self.rules, large_plates, single_row=self._read_once,
+                                        batch_read=getattr(self.reader, "read_batch", None))
                 dets.extend(hits)
                 self._link_plates(dets)
                 lane.update(self.far.stats)
@@ -291,6 +292,12 @@ class Pipeline:
                 else:
                     read = self._ocr(crop)
                     m = self.rules.fit(read.text, read.alts)
+                    # A truncated read can fit a shorter grammar by changing
+                    # a letter to a digit. For small live plates use exact votes
+                    # here and let the far reader corroborate corrected strings.
+                    if (m and m.cost and tracking and self.far and self.far.scan
+                            and d.bbox[2] - d.bbox[0] < 80):
+                        m = None
                     observed_text = m.text if m else None
                     d.extra["plate_raw"] = read.text
                     voter.add(m.text if m else None, weight * (m.score if m else 1.0))

@@ -376,3 +376,103 @@ def test_live_storage_keeps_different_confirmed_numbers(c, monkeypatch, tmp_path
         for i, text in enumerate(["GJ05AB1234", "GJ05AB1234", "GJ05AB1235", ""]):
             events._store(db, cam, {"id": i, "kind": "plate", "text": text, "conf": "95%"})
         assert sorted(row.plate for row in db.query(VehDet)) == ["GJ05AB1234", "GJ05AB1235"]
+
+
+def test_live_burst_survives_ui_eviction_and_database_retry(c, monkeypatch, tmp_path):
+    from pathlib import Path
+    from api import events
+    from api.models import VehDet
+    from app.types import Detection
+
+    state = events.le.State()
+    monkeypatch.setattr(events.le, "S", state)
+    monkeypatch.setattr(events, "_cache", {})
+    monkeypatch.setattr(events.cfg, "media_dir", str(tmp_path))
+    plates = [f"GJ05AB{1000+i}" for i in range(120)]
+    for i, text in enumerate(plates):
+        d = Detection("plate", "plate", .95, (0, 0, 64, 24), extra={"text": text})
+        state.add(d, np.full((24, 64, 3), i, dtype=np.uint8))
+    assert len(state.events) == events.le.MAX_EVENTS
+    assert events.le.state()["pending_plates"] == len(plates)
+    with Session() as db:
+        cam = db.get(Camera, 1)
+        store = events._store
+
+        def fail(db, cam, event, image):
+            if event["id"] == 11:
+                raise OSError("simulated media outage")
+            store(db, cam, event, image)
+
+        monkeypatch.setattr(events, "_store", fail)
+        with pytest.raises(OSError):
+            events._drain_live(db, cam, 0)
+        assert len(state.pending_plates) == 110
+        monkeypatch.setattr(events, "_store", store)
+        assert events._drain_live(db, cam, 0) == 120
+        assert not state.pending_plates
+        assert events._drain_live(db, cam, 120) == 120
+        saved = db.query(VehDet).order_by(VehDet.id).all()
+        assert [v.plate for v in saved] == plates
+        assert all(Path(v.snapshot).read_bytes().startswith(b"\xff\xd8") for v in saved)
+
+
+@pytest.mark.skipif(os.getenv("RUN_DISTANCE_REPLAY") != "1", reason="requires local plate and OCR weights")
+def test_crowded_plate_grid_through_ocr_and_storage(c, monkeypatch, tmp_path):
+    """Controlled readability test. No vehicle boxes or ground truth supplied to OCR."""
+    from dataclasses import replace
+    from pathlib import Path
+
+    import cv2
+    from api import events
+    from api.models import VehDet
+    from app.config import settings
+    from app.live_preview import fresh_events
+    from app.pipeline import Pipeline
+    from app.plate_display import PlateDisplay
+
+    class MissedVehicles:
+        def detect(self, frame):
+            return []
+
+    monkeypatch.setenv("OCR_DEVICE", "cpu")
+    monkeypatch.setattr(events, "_cache", {})
+    monkeypatch.setattr(events.cfg, "media_dir", str(tmp_path))
+    state = events.le.State()
+    monkeypatch.setattr(events.le, "S", state)
+    config = replace(settings, output_dir=tmp_path, plate_weights="models/far.onnx")
+    pipeline = Pipeline(objects=MissedVehicles(), cfg=config)
+    pipeline.set_zone({"enabled": True, "auto": True, "roi": [0, 0, 1, 1]})
+    image = np.full((1944, 2592, 3), 124, np.uint8)
+    expected = {}
+    for k in range(120):
+        row, col = divmod(k, 12)
+        x, y = 108 + 216*col, 97 + 194*row
+        text = f"GJ05AB{1234 + k*59}"
+        expected[row, col] = text
+        for w, h, color in [(102, 66, 48), (90, 24, 12), (87, 21, 244)]:
+            cv2.rectangle(image, (x-w, y-h), (x+w, y+h), (color,)*3, -1)
+        cv2.putText(image, text, (x-77, y+10), cv2.FONT_HERSHEY_SIMPLEX, .77, (15,)*3, 2, cv2.LINE_AA)
+
+    display, last = PlateDisplay(), {}
+    for i in range(4):
+        ds = pipeline.analyse(image, tracking=True, live=True)
+        for d in ds:
+            d.extra["text"] = d.extra.get("plate_text")
+        display.update(image, ds, ds, image, i, i)
+        for _, d in fresh_events(ds, display.active, image, last, i, 10, False):
+            state.add(d, pipeline.best_plate(d))
+        if i < 2:
+            assert not display.active
+        else:
+            assert len(display.active) == 120
+            for plate in display.active:
+                x, y, r, b = plate["bbox"]
+                cell = (int((y+b)/388), int((x+r)/432))
+                assert plate["text"] == expected[cell]
+    assert len(state.pending_plates) == 120
+    with Session() as db:
+        events._drain_live(db, db.get(Camera, 1), 0)
+        records = db.query(VehDet).all()
+        assert len(records) == 120
+        assert {v.plate for v in records} == set(expected.values())
+        assert all(Path(v.snapshot).is_file() for v in records)

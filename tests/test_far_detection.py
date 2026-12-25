@@ -217,6 +217,9 @@ def test_yolo_offsets_and_confidence_are_per_call():
     assert [d.bbox for d in hits] == [(65, 60, 116, 74), (310, 120, 361, 134)]
     detector.detect_in_boxes(FRAME, boxes[:1])
     assert detector.model.calls == [(2, 0.25, 640), (1, 0.4, 640)]
+    burst = detector.detect_in_boxes(FRAME, boxes * 60, pad=0)
+    assert [p.extra["src_box"] for p in burst] == list(range(120))
+    assert max(n for n, _, _ in detector.model.calls) <= 8
 
 
 def test_missing_far_section_in_custom_profile():

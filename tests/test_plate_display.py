@@ -79,3 +79,24 @@ def test_confirmed_number_logged_once_while_parked():
     assert len(list(fresh_events([plate], [], frame, last, 630, 10, False))) == 1
     unknown = Detection("plate", "plate", 0.98, (10, 10, 90, 36))
     assert not list(fresh_events([unknown], [], frame, last, 900, 10, False))
+
+
+def test_120_independent_labels_reconnect_and_departure():
+    d = PlateDisplay()
+    image = np.random.default_rng(7).integers(0, 255, (1944, 2592, 3), dtype=np.uint8)
+    plates = []
+    for i in range(120):
+        row, col = divmod(i, 12)
+        plate = label(f"GJ05AB{1000+i}")
+        x, y = 40 + col*210, 50 + row*180
+        plate.bbox = (x, y, x+100, y+24)
+        plates.append(plate)
+    assert len(d.update(image, [], plates, image, 1, 0)) == 120
+    assert len(d.update(image.copy(), [], [], None, 2, 120)) == 120
+    assert len(d.frozen()) == 120 and not d.active
+    assert len(d.update(image, [], [], None, 3, 240)) == 120
+    replacement = image.copy()
+    replacement[:180] = 0
+    d.update(replacement, [], [], None, 4, 241)
+    assert {a["text"] for a in d.active} == {p.extra["text"] for p in plates[12:]}
+    assert not d.update(np.zeros_like(image), [], [], None, 5, 242)

@@ -1,0 +1,59 @@
+"""Supplement live detection with high-contrast, single-line plate borders."""
+
+import cv2
+import numpy as np
+
+from app.tilted_plate import upright
+from app.types import Detection
+
+
+def border_hits(frame, cfg):
+    """Find native-size rectangles containing a row of separated dark strokes.
+
+    These are geometric proposals only. They carry no detector confidence and
+    must pass the same image quality, OCR and temporal checks as neural hits.
+    """
+    h, w = frame.shape[:2]
+    x, y, r, b = [round(a * n) for a, n in zip(cfg["roi"], (w, h, w, h))]
+    if min(r - x, b - y) < cfg["min_height"]:
+        return
+    gray = cv2.cvtColor(frame[y:b, x:r], cv2.COLOR_BGR2GRAY)
+    binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)[1]
+    contours = cv2.findContours(binary, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0]
+    for c in contours:
+        if cv2.contourArea(c) < cfg["min_width"] * cfg["min_height"] * 0.75:
+            continue
+        (cx, cy), (width, height), angle = cv2.minAreaRect(c)
+        if height > width:
+            width, height = height, width
+            angle += 90
+        angle = (angle + 90) % 180 - 90
+        if (
+            height < cfg["min_height"]
+            or width < cfg["min_width"]
+            or not 2.6 <= width / height <= 6.5
+            or abs(angle) > 70
+            or cv2.contourArea(c) < 0.82 * width * height
+        ):
+            continue
+        rect = (cx, cy, width, height, angle)
+        plate = upright(gray, rect, pad=(0, 0))
+        if plate.std() < 24:
+            continue
+        ink = cv2.threshold(plate, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+        rows, cols = ink.shape
+        band = ink[rows // 4 : 3 * rows // 4, cols // 20 : -max(1, cols // 20)]
+        if not 0.12 <= band.mean() / 255 <= 0.65:
+            continue
+        # Count dark runs across several scan lines. Reject windows and blank signs.
+        runs = np.count_nonzero(np.diff(band > 0, axis=1), axis=1) / 2
+        if not 7 <= np.median(runs) <= 23:
+            continue
+        l, t, dw, dh = cv2.boundingRect(c)
+        box = (x + l, y + t, x + l + dw, y + t + dh)
+        extra = {
+            "zone": "far",
+            "border_only": True,
+            "rotated_rect": (x + cx, y + cy, width, height, angle),
+        }
+        yield Detection("plate", "plate", 0.0, box, extra=extra)

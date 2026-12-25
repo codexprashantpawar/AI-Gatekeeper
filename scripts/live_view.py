@@ -118,6 +118,7 @@ PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name
      <div class="flex flex-wrap items-center gap-3">
       <b class="text-primary">Distant plates</b>
       <label><input type="checkbox" id="laneOn"> Enable</label>
+      <label><input type="checkbox" id="laneAuto"> Auto tilt</label>
       <label>Plate tilt (°) <input id="laneRoll" type="number" min="-90" max="90" step="any" value="0" class="w-16 border rounded p-1" title="Positive if the plate slopes down to the right"></label>
       <button id="laneDraw" class="px-3 py-2 rounded-lg bg-surface-container">Draw lane</button>
       <button id="laneSave" class="px-3 py-2 rounded-lg bg-secondary text-white">Save lane</button>
@@ -238,7 +239,7 @@ class State:
         self.lock = threading.Lock()
         self.jpg, self.status, self.ms = None, "starting", 0
         self.events, self.imgs, self.plate = [], {}, None
-        self.zone = load_zone(load_profile())
+        self.zone = load_zone(load_profile(), live=True)
         self.active_plates = []
         self.preview_fps = 0.0
         self.debug = {}
@@ -460,6 +461,8 @@ class Reader(threading.Thread):
                     for _ in range(int((time.time() - t) * fps)):
                         cap.grab()
             cap.release()
+            if not local and not self.ok:
+                time.sleep(0.25)
             if self.replay_all and local:
                 while not self.stop and self.url == url:
                     time.sleep(.1)
@@ -612,12 +615,15 @@ def main():
             rendered = keyframe
             observed, ref, t0, best, source_frame = result
             dets = overlay(observed, ref, t0, frame, not reader.sync)
-            if reader.ok or reader.sync:
+            online = reader.ok or reader.sync
+            if online:
                 dets = display.update(frame, dets, observed, source_frame, t0, time.monotonic())
-                S.active_plates = display.active
+                active = display.active
             else:
-                display = PlateDisplay()
-                S.active_plates, dets = [], []
+                # A stream outage freezes the last image. Keep visual references,
+                # never count the frozen frame or report live vehicles from it.
+                dets = display.frozen()
+                active = []
                 detector.reset_pending = True
                 detector.out = ([], None, 0, {}, None)
             view, sx, sy = preview(frame, not reader.sync)
@@ -627,14 +633,19 @@ def main():
             draw(view, dets, sx, sy, show_score=True)
             still = reader.sync and Path(str(reader.url)).suffix.lower() in IMG
             # Never crop an old detection out of the new preview.
-            events = observed if t0 != announced else []
-            for index, d in fresh_events(events, S.active_plates, frame, last, now, settings.cooldown_seconds, still):
+            if not online:
+                cv2.rectangle(view, (0, 0), (view.shape[1], 34), (15, 45, 150), -1)
+                cv2.putText(view, "RECONNECTING - LAST FRAME", (10, 24),
+                            cv2.FONT_HERSHEY_SIMPLEX, .65, (255, 255, 255), 2)
+            events = observed if online and t0 != announced else []
+            for index, d in fresh_events(events, active, frame, last, now, settings.cooldown_seconds, still):
                 picture = best.get(index)
                 if picture is None:
                     picture = crop(source_frame, d.bbox, 0.1)
                 S.add(d, picture)
             announced = t0
-            if not reader.ok:
+            if not online:
+                S.save = False
                 st = "camera disconnected - reconnecting"
             elif frame[::16, ::16].mean() < 15:
                 st = "image too dark / camera covered"
@@ -642,9 +653,6 @@ def main():
                 st = f"{S.label} | AI: {detector.ms} ms/frame | {detector.pipe.timings} | detections: {len(dets)}"
 
             ok, buf = cv2.imencode(".jpg", view, [cv2.IMWRITE_JPEG_QUALITY, 80 if not reader.sync else 92])
-            if ok:
-                S.jpg = buf.tobytes()
-                S.scan = False
             if S.debug.get("ocr_available") is False:
                 st += " | OCR unavailable"
             rate.tick(seq)
@@ -653,9 +661,12 @@ def main():
                 st += f" | preview: {S.preview_fps} fps"
             else:
                 S.preview_fps = 0.0
-            S.status = st
+            with S.lock:
+                if ok:
+                    S.jpg, S.scan = buf.tobytes(), False
+                S.status, S.active_plates = st, active
 
-            if S.save:
+            if S.save and online:
                 meta, folder = save_event(frame, dets, settings.camera_id)
                 print("saved", folder)
             S.save = False

@@ -36,6 +36,7 @@
 
   "far": {
     "enabled": false,
+    "auto_live": true,
     "roi": [0.15, 0.25, 0.85, 0.60],
     "tile_px": 640,
     "overlap": 0.22,
