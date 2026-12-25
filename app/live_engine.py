@@ -1,20 +1,23 @@
 """Live camera engine used by the API (no web server here)."""
-import os, threading, time
+import os
+import threading
+import time
+import traceback
 from pathlib import Path
 
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 import cv2
 import torch
+
 from app.config import load_profile, settings
-from app.roi import load_zone
 from app.evidence import crop, save_event
 from app.faces import FaceEngine, Gallery
+from app.live_preview import PreviewRate, draw, fresh_events, gray, overlay, preview
 from app.pipeline import Pipeline
+from app.plate_display import PlateDisplay
+from app.roi import load_zone
 from app.types import Detection
 
-GREEN, BLUE = (0, 255, 0), (255, 140, 0)
-FACE_OK, FACE_NO = (0, 255, 255), (80, 80, 255)
-GW, GH = 160, 90
 MAX_EVENTS = 30
 IMG = {".jpg", ".jpeg", ".png", ".bmp"}
 
@@ -25,6 +28,8 @@ class State:
         self.jpg, self.status = None, "starting"
         self.events, self.imgs, self.plate = [], {}, None
         self.zone = load_zone(load_profile())
+        self.active_plates = []
+        self.preview_fps = 0.0
         self.debug = {}
         self.nid, self.save = 0, False
         self.src, self.cam, self.label = None, "", "CAMERA"
@@ -54,7 +59,7 @@ class State:
                 self.imgs.pop(old["id"], None)
                 self.embs.pop(old["id"], None)
             del self.events[MAX_EVENTS:]
-            if d.kind == "plate":
+            if d.kind == "plate" and (text or not (self.plate and self.plate["text"])):
                 self.imgs["plate"] = self.imgs[self.nid]
                 self.plate = ev
 
@@ -65,8 +70,8 @@ G = Gallery()
 
 def state():
     with S.lock:
-        return dict(status=S.status, plate=S.plate, events=S.events, scan=S.scan, msg=S.msg,
-                    zone=S.zone, diagnostics=S.debug, cnt=S.cnt, faces=list(dict.fromkeys(list(G.names))))
+        return dict(status=S.status, plate=S.plate, active_plates=S.active_plates, events=list(S.events), scan=S.scan, msg=S.msg,
+                    zone=S.zone, diagnostics=S.debug, preview_fps=S.preview_fps, cnt=S.cnt, faces=list(dict.fromkeys(list(G.names))))
 
 
 def get_img(k):
@@ -77,17 +82,6 @@ def get_img(k):
 def get_emb(k):
     with S.lock:
         return S.embs.get(int(k))
-
-
-def gray(f):
-    return cv2.resize(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), (GW, GH)).astype("float32")
-
-
-def brackets(img, x1, y1, x2, y2, col, t=2):
-    n = max(14, min(x2 - x1, y2 - y1) // 4)
-    for x, y, sx, sy in ((x1, y1, 1, 1), (x2, y1, -1, 1), (x1, y2, 1, -1), (x2, y2, -1, -1)):
-        cv2.line(img, (x, y), (x + sx * n, y), col, t)
-        cv2.line(img, (x, y), (x, y + sy * n), col, t)
 
 
 class Reader(threading.Thread):
@@ -150,7 +144,7 @@ class Reader(threading.Thread):
 
     def get(self):
         with self.lock:
-            return None if self.frame is None else self.frame.copy()
+            return self.frame, self.seq
 
 
 class Detector(threading.Thread):
@@ -162,7 +156,7 @@ class Detector(threading.Thread):
         self.pipe = Pipeline()
         self.reset_pending, self.last_seq = False, -1
         self.faces = FaceEngine()
-        self.out, self.ms = ([], None, 0, {}), 0
+        self.out, self.ms = ([], None, 0, {}, None), 0
 
     def run(self):
         while not self.stop:
@@ -177,7 +171,6 @@ class Detector(threading.Thread):
                 time.sleep(0.01)
                 continue
             self.last_seq = seq
-            f = f.copy()
             if self.reset_pending:
                 self.reset_pending = False
                 self.pipe.reset()
@@ -185,34 +178,17 @@ class Detector(threading.Thread):
             still = self.reader.sync and Path(str(self.reader.url)).suffix.lower() in IMG
             try:
                 self.pipe.set_zone(S.zone)
-                dets = self.pipe.analyse(f, tracking=not still)
+                dets = self.pipe.analyse(f, tracking=not still, live=not self.reader.sync)
             except Exception:
-                import traceback; traceback.print_exc()
+                traceback.print_exc()
                 dets = []
-                print("dets", [(d.kind, round(d.confidence, 2), d.extra.get("plate_status"), d.extra.get("plate_raw")) for d in dets])
             for p in dets:
                 if p.kind == "plate" and p.extra.get("plate_text"):
                    p.extra["text"] = p.extra["plate_text"]
-            # fc = self.faces.c
-            # fmin, rpx = float(fc["min_score"]), int(fc["min_recog_px"])
-            # big = lambda x: min(x.bbox[2] - x.bbox[0], x.bbox[3] - x.bbox[1]) >= rpx
-            # inside = lambda x, b: b[0] <= (x.bbox[0] + x.bbox[2]) / 2 <= b[2] and b[1] <= (x.bbox[1] + x.bbox[3]) / 2 <= b[3]
-            # fs = [x for x in self.faces.faces(f) if x.score >= fmin and big(x)]
-            # people = [p for p in dets if p.kind == "person" and not any(inside(x, p.bbox) for x in fs)]
-            # if people:
-            #     fs += [x for x in self.faces.faces_in(f, [p.bbox for p in people]) if x.score >= fmin and big(x)]
-            # for x in fs:
-            #     # n, sim = G.match(x.emb); print("match", n, round(sim, 2), G.thr, G.margin, int(x.bbox[2] - x.bbox[0]))
-            #     n, sim = G.match(x.emb)
-            #     dets.append(Detection("face", "face", sim if G.names else x.score, x.bbox,
-            #                           extra={"text": (n or "UNKNOWN") if G.names else "FACE", "known": n is not None,
-            #                                  "emb": x.emb}))
-
             try:
                 fc = self.faces.c
                 fmin, rpx = float(fc["min_score"]), int(fc["min_recog_px"])
                 big = lambda x: min(x.bbox[2] - x.bbox[0], x.bbox[3] - x.bbox[1]) >= rpx
-                inside = lambda x, b: b[0] <= (x.bbox[0] + x.bbox[2]) / 2 <= b[2] and b[1] <= (x.bbox[1] + x.bbox[3]) / 2 <= b[3]
                 fs = []
                 people = [p for p in dets if p.kind == "person"]
                 if people:
@@ -223,12 +199,12 @@ class Detector(threading.Thread):
                                           extra={"text": (n or "UNKNOWN") if G.names else "FACE", "known": n is not None,
                                                  "emb": x.emb}))
             except Exception:
-             import traceback; traceback.print_exc()
+                traceback.print_exc()
             if source != self.reader.url or self.reset_pending:
                 continue
             S.debug = self.pipe.diagnostics
             best = {i: self.pipe.best_plate(d) for i, d in enumerate(dets) if d.kind == "plate"}
-            self.out = (dets, gray(f), t, best)
+            self.out = (dets, gray(f) if dets and not self.reader.sync else None, t, best, f)
             self.ms = int((time.time() - t) * 1000)
             self.reader.seen = seq
 
@@ -241,11 +217,11 @@ class Engine:
     def start(self, url=None):
         cu = settings.camera_url
         url = url or (cu if cu.startswith("rtsp") or cu.isdigit() else cu.rstrip("/") + "/video")
-        torch.set_num_threads(max(1, (os.cpu_count() or 4) - 2))
+        torch.set_num_threads(max(1, min(4, (os.cpu_count() or 4) - 2)))
         S.cam = int(url) if str(url).isdigit() else url
         self.reader = Reader(url)
-        self.reader.start()
         self.detector = Detector(self.reader)
+        self.reader.start()
         self.detector.start()
         threading.Thread(target=self._loop, daemon=True).start()
 
@@ -258,20 +234,26 @@ class Engine:
 
     def _loop(self):
         reader, detector, last = self.reader, self.detector, {}
+        rate, rendered, announced = PreviewRate(), None, None
+        display = PlateDisplay()
         while not self.stop:
             if S.src:
+                S.active_plates = []
+                display = PlateDisplay()
+                rate = PreviewRate()
                 with reader.lock:
                     reader.url, S.src = S.src, None
                     reader.frame = None
                     detector.reset_pending = True
+                S.jpg = None
                 S.label = "CAMERA" if reader.url == S.cam else Path(str(reader.url)).name.split("_", 1)[-1]
                 last.clear()
                 with S.lock:
                     S.events.clear(); S.imgs.clear(); S.plate = None; S.cnt = {}
-                detector.out = ([], None, 0, {})
+                detector.out = ([], None, 0, {}, None)
                 S.debug = {}
                 S.scan = Path(str(reader.url)).is_file()
-            frame = reader.get()
+            frame, seq = reader.get()
             if frame is None:
                 S.status = ("camera disconnected - reconnecting" if not reader.ok else "waiting for first frame")
                 time.sleep(0.03)
@@ -280,44 +262,52 @@ class Engine:
                 S.status = f"scanning {S.label}..."
                 time.sleep(0.02)
                 continue
-            dets, ref, t0, best = detector.out
+            result = detector.out
+            keyframe = (seq, result[2], reader.ok)
+            if keyframe == rendered and not S.save:
+                time.sleep(0.008)
+                continue
+            rendered = keyframe
+            observed, ref, t0, best, source_frame = result
             h, w = frame.shape[:2]
-            (dx, dy), resp = cv2.phaseCorrelate(ref, gray(frame)) if ref is not None and not reader.sync else ((0, 0), 1)
-            if not reader.sync and (time.time() - t0 > 5 or resp < 0.05):
-                dets = []
-            dx, dy = dx * w / GW, dy * h / GH
-            dets = [Detection(d.kind, d.label, d.confidence,
-                              (d.bbox[0] + dx, d.bbox[1] + dy, d.bbox[2] + dx, d.bbox[3] + dy), extra=d.extra)
-                    for d in dets]
-            view, now = frame.copy(), time.time()
-            for index, d in enumerate(dets):
-                x1, y1, x2, y2 = map(int, d.bbox)
-                col = (FACE_OK if d.extra.get("known") else FACE_NO) if d.kind == "face" else BLUE if d.kind == "vehicle" else GREEN
-                brackets(view, x1, y1, x2, y2, col, 3)
-                tag = d.extra.get("text") or ("number plate" if d.kind == "plate" else d.label)
-                # txt = f"{tag.upper()} {d.confidence:.0%}"
-                txt = f"{tag.upper()}"  # score hidden for client demo: f"{tag.upper()} {d.confidence:.0%}"
-                (tw, th), _ = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 1)
-                y0 = max(th + 12, y1)
-                cv2.rectangle(view, (x1, y0 - th - 12), (x1 + tw + 10, y0), col, -1)
-                cv2.putText(view, txt, (x1 + 5, y0 - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 1)
-                cx, cy = (d.bbox[0] + d.bbox[2]) / 2, (d.bbox[1] + d.bbox[3]) / 2
-                key = (d.kind, d.extra.get("text") or d.label, int(cx * 4 / w), int(cy * 4 / h))
-                still = reader.sync and Path(str(reader.url)).suffix.lower() in IMG
-                if (key not in last) if still else (now - last.get(key, 0) > settings.cooldown_seconds):
-                    last[key] = now
-                    S.add(d, best[index] if best.get(index) is not None else crop(frame, d.bbox, 0.35 if d.kind == "face" else 0.1))
+            dets = overlay(observed, ref, t0, frame, not reader.sync)
+            if reader.ok or reader.sync:
+                dets = display.update(frame, dets, observed, source_frame, t0, time.monotonic())
+                S.active_plates = display.active
+            else:
+                display = PlateDisplay()
+                S.active_plates, dets = [], []
+                detector.reset_pending = True
+                detector.out = ([], None, 0, {}, None)
+            view, sx, sy = preview(frame, not reader.sync)
+            now = time.time()
+            draw(view, dets, sx, sy, show_score=False)
+            still = reader.sync and Path(str(reader.url)).suffix.lower() in IMG
+            # Never crop an old detection out of the new preview.
+            events = observed if t0 != announced else []
+            for index, d in fresh_events(events, S.active_plates, frame, last, now, settings.cooldown_seconds, still):
+                picture = best.get(index)
+                if picture is None:
+                    picture = crop(source_frame, d.bbox, 0.35 if d.kind == "face" else 0.1)
+                S.add(d, picture)
+            announced = t0
             if not reader.ok:
                 st = "camera disconnected - reconnecting"
-            elif frame.mean() < 15:
+            elif frame[::16, ::16].mean() < 15:
                 st = "image too dark / camera covered"
             else:
-              st = f"{S.label} {w}x{h} | AI: {detector.ms} ms/frame | detections: {len(dets)}"
-            if w > 1280:
-                view = cv2.resize(view, (1280, int(h * 1280 / w)))
-            ok, buf = cv2.imencode(".jpg", view, [cv2.IMWRITE_JPEG_QUALITY, 90])
+                st = f"{S.label} {w}x{h} | AI: {detector.ms} ms/frame | detections: {len(dets)}"
+            ok, buf = cv2.imencode(".jpg", view, [cv2.IMWRITE_JPEG_QUALITY, 80 if not reader.sync else 90])
             if ok:
                 S.jpg, S.scan = buf.tobytes(), False
+            if S.debug.get("ocr_available") is False:
+                st += " | OCR unavailable"
+            rate.tick(seq)
+            if not reader.sync:
+                S.preview_fps = rate.fps if reader.ok else 0.0
+                st += f" | preview: {S.preview_fps} fps"
+            else:
+                S.preview_fps = 0.0
             S.status = st
             if S.save:
                 _, folder = save_event(frame, dets, settings.camera_id)

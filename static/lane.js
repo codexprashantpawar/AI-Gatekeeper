@@ -34,6 +34,7 @@
   function restore() {
     draft = saved.roi;
     enabled.checked = saved.enabled;
+    el("laneRoll").value = saved.roll_deg ?? 0;
     drawMode(false);
     message("");
   }
@@ -65,6 +66,9 @@
     if (!draft) return;
     try {
       const zone = {enabled: enabled.checked, roi: draft};
+      const angle = el("laneRoll").valueAsNumber;
+      if (!Number.isFinite(angle) || Math.abs(angle) > 90) return message("Set tilt from -90 to 90 degrees.");
+      if (angle || saved?.roll_deg === 0) zone.roll_deg = angle;
       const response = await fetch("/api/zone", {
         method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(zone)
       });
@@ -81,6 +85,8 @@
       saved = state.zone;
       restore();
     }
+    const active = (state.active_plates || []).map(p => p.text);
+    el("laneActive").textContent = active.length ? "In view   " + active.join("   ·   ") : "";
     const d = state.diagnostics;
     if (!d?.resolution) {
       el("laneDebug").textContent = "Waiting for analysis";
@@ -88,6 +94,9 @@
     }
     const count = (n, name) => n + " " + name + (n === 1 ? "" : "s");
     const summary = [d.resolution.join(" × "), count(d.vehicles, "vehicle")];
+    if (state.preview_fps) summary.push(state.preview_fps + " preview fps");
+    if (d.ocr_available === false) summary.push("OCR unavailable");
+    if (d.lane.roll_deg) summary.push(d.lane.roll_deg + "° tilt correction");
     if (d.clip_frame) summary.push("Frame " + d.clip_frame);
     if (!d.lane.enabled) summary.push("Distant search off");
     else if (d.lane.error) summary.push("Distant search failed (" + d.lane.error + ")");

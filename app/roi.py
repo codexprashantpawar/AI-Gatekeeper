@@ -23,7 +23,13 @@ def validate_zone(value):
         raise ValueError("Select a rectangle inside the image")
     if roi[2] - roi[0] < 0.02 or roi[3] - roi[1] < 0.02:
         raise ValueError("Select a larger rectangle")
-    return {"enabled": value["enabled"], "roi": roi}
+    angle = value.get("roll_deg", 0)
+    if type(angle) not in (int, float) or not -90 <= angle <= 90:
+        raise ValueError("Plate angle must be between -90 and 90 degrees")
+    zone = {"enabled": value["enabled"], "roi": roi}
+    if "roll_deg" in value:
+        zone["roll_deg"] = angle
+    return zone
 
 
 def zone_path(cfg=settings):
@@ -33,6 +39,9 @@ def zone_path(cfg=settings):
 
 def load_zone(profile, cfg=settings):
     default = validate_zone(profile.get("far", {"enabled": False, "roi": [0, 0, 1, 1]}))
+    angle = getattr(cfg, "plate_roll_deg", 0)
+    if angle:
+        default = validate_zone({"enabled": True, "roi": [0, 0, 1, 1], "roll_deg": angle})
     path = zone_path(cfg)
     try:
         return validate_zone(json.loads(path.read_text(encoding="utf-8")))

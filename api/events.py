@@ -7,7 +7,6 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from sqlalchemy import func, select
@@ -15,12 +14,12 @@ from sqlalchemy.orm import Session as DB
 
 from api import schemas as s
 from api.db import Session, get_db
-from app import live_engine as le
-from app.config import load_profile
 from api.deps import audit, current_user, ingest_key, need, to_utc
 from api.models import Alert, Camera, FaceDet, Person, User, VehDet, Vehicle, now
 from api.rules import face_verdict, norm_plate, vehicle_verdict
 from api.settings import cfg
+from app import live_engine as le
+from app.config import load_profile
 
 r = APIRouter(tags=["events"])
 
@@ -225,10 +224,6 @@ def _sync_gallery(db):
 _cache, _unk = {}, []
 
 
-def _near(a, b):
-    return bool(a and b and len(a) == len(b) and sum(x != y for x, y in zip(a, b)) <= 1)
-
-
 def _sharp(b):
     im = cv2.imdecode(np.frombuffer(b, np.uint8), cv2.IMREAD_GRAYSCALE) if b else None
     return 0.0 if im is None else float(cv2.Laplacian(im, cv2.CV_64F).var()) * min(im.shape[:2])
@@ -276,7 +271,7 @@ def _store(db, cam, ev):
             return
         tag = "plate" if plate else "veh"
         hit = next((v for k, v in _cache.items() if k[0] == cam.id and k[1] == tag and t - v["t"] < sc["plate_s"]
-                    and (k[2] == (plate or label) or (plate and _near(k[2], plate)))), None)
+                    and k[2] == (plate or label)), None)
         if hit and _seen(db, VehDet, hit, q, b, ev):
             return
         veh = db.scalar(select(Vehicle).where(Vehicle.plate == plate, Vehicle.deleted_at.is_(None))) if plate else None
@@ -343,9 +338,10 @@ def _bridge_loop():
                     db.commit()
                     last_beat = time.time()
                 for ev in sorted((e for e in le.state()["events"] if e["id"] > last_id), key=lambda e: e["id"]):
+                    if not cam:
+                        break
+                    _store(db, cam, ev)
                     last_id = ev["id"]
-                    if cam:
-                        _store(db, cam, ev)
         except Exception:
             _log.exception("bridge error")
         _halt.wait(1.0)

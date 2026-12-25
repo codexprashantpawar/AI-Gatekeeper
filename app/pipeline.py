@@ -11,12 +11,13 @@ import time
 
 from app.config import DEFAULT_PROFILE, load_profile, settings
 from app.far_detection import FarLane
-from app.roi import load_zone, validate_zone
 from app.plate_rules import PlateRules
 from app.plate_vote import PlateVoter
 from app.postprocess import _area, nms, suppress
 from app.quality import assess, crop_box
+from app.roi import load_zone, validate_zone
 from app.tiling import detect_tiled
+from app.tilted_plate import read_tilted, tilted_border
 from app.tracker import IoUTracker
 from app.types import PlateRead
 
@@ -86,6 +87,8 @@ class Pipeline:
     def best_plate(self, d):
         if self.far and d.extra.get("zone") == "far" and d.extra.get("plate_confirmed"):
             return self.far.best.get(d.extra.get("far_id", d.track_id))
+        if d.extra.get("plate_confirmed"):
+            return self._upright.get((d.track_id, d.extra["plate_text"]))
         return None
 
     def reset(self):
@@ -93,6 +96,8 @@ class Pipeline:
         self._reset_lane()
         self.tracker.reset()
         self.voters.clear()
+        self._upright = {}
+        self._slow_live = False
         self._last_event.clear()
         self._frame_no = 0
 
@@ -101,15 +106,19 @@ class Pipeline:
         return round((time.perf_counter() - t0) * 1000, 1)
 
     # ------------------------------------------------------------------
-    def analyse(self, frame, tracking=None):
+    def analyse(self, frame, tracking=None, *, live=False):
         tracking = self.cfg.tracking_enabled if tracking is None else bool(tracking)
         self._frame_no += 1
         tm = {}
 
         t = time.perf_counter()
-        objs = self._detect_objects(frame, tracking)
+        fast = live and (self._slow_live or getattr(self.cfg, "live_fast", False) or
+                         bool(self.zone["enabled"] and "roll_deg" in self.zone))
+        objs = self._detect_objects(frame, tracking, fast)
         self.last_objs = objs
         tm["objects_ms"] = self._ms(t)
+        if live and not fast and self._frame_no > 1 and tm["objects_ms"] > 800:
+            self._slow_live = True
 
         t = time.perf_counter()
         dets = objs + self._detect_plates(frame, objs)
@@ -122,7 +131,10 @@ class Pipeline:
             dets, dead = self.tracker.update(dets, frame)
             for tid in dead:
                 self.voters.pop(tid, None)
+            if dead:
+                self._upright = {k: v for k, v in self._upright.items() if k[0] not in dead}
         else:
+            self._upright.clear()
             for d in dets:
                 d.is_new = True
         tm["track_ms"] = self._ms(t)
@@ -152,18 +164,19 @@ class Pipeline:
         self.timings = tm
         self.diagnostics = {
             "resolution": [frame.shape[1], frame.shape[0]], "vehicles": sum(d.kind == "vehicle" for d in objs),
-            "lane": lane, "timings": tm,
+            "lane": lane, "timings": tm, "fast_live": fast, "ocr_available": self.reader is not None,
             "plates": [{"zone": d.extra.get("zone", "standard"),
+                        "roll_deg": d.extra.get("roll_deg"),
                         "size": [round(d.bbox[2]-d.bbox[0]), round(d.bbox[3]-d.bbox[1])],
                         "status": d.extra.get("plate_status"), "reads": d.extra.get("plate_reads", 0),
                         "sharpness": d.extra.get("quality", {}).get("sharpness")}
                        for d in dets if d.kind == "plate"]}
         return dets
 
-    def _detect_objects(self, frame, tracking):
+    def _detect_objects(self, frame, tracking, fast=False):
         tl = self.det_cfg.get("tiling") or {}
         use_tiles = tl.get("enabled_video" if tracking else "enabled", False)
-        raw = detect_tiled(self.objects.detect, frame, tl) if use_tiles \
+        raw = detect_tiled(self.objects.detect, frame, tl) if use_tiles and not fast \
             else self.objects.detect(frame)
         return suppress(raw, self.det_cfg, frame.shape)
 
@@ -254,10 +267,21 @@ class Pipeline:
                 d.extra["plate_status"] = "ocr_unavailable"
                 continue
             voter = self._voter(d, tracking)
+            observed_text = None
             skip = (tracking and voter.stable
                     and self._frame_no % pp["voting"]["reread_every"] != 0)
-            if skip:
+            if skip or d.extra.get("coasting"):
                 d.extra["plate_status"] = "tracked"
+            elif (rect := tilted_border(frame, d.bbox)) is not None:
+                text, weight, upright = read_tilted(
+                    frame, rect, pp["quality"], self._read_once, self.rules, d.extra
+                )
+                if text:
+                    d.extra["plate_status"] = "reading"
+                    observed_text = text
+                    self._upright[(d.track_id, text)] = upright
+                if weight:
+                    voter.add(text, weight)
             else:
                 crop = crop_box(frame, d.bbox, pp["ocr_pad"])
                 ok, weight, info = assess(crop, pp["quality"])
@@ -267,6 +291,7 @@ class Pipeline:
                 else:
                     read = self._ocr(crop)
                     m = self.rules.fit(read.text, read.alts)
+                    observed_text = m.text if m else None
                     d.extra["plate_raw"] = read.text
                     voter.add(m.text if m else None, weight * (m.score if m else 1.0))
                     d.extra["plate_status"] = "reading"
@@ -275,6 +300,7 @@ class Pipeline:
             d.extra["plate_conf"] = round(float(res.share), 3)
             d.extra["plate_reads"] = int(res.reads)
             if res.confirmed:
+                d.extra["fresh_read"] = observed_text == res.text
                 d.extra["plate_text"] = res.text
                 d.extra["plate_confirmed"] = True
                 d.extra["plate_status"] = "confirmed"
@@ -302,7 +328,9 @@ class Pipeline:
                 return {"suppressed": True}
             for k in fresh:
                 self._last_event[k] = now
-        from app.evidence import save_event   # lazy: keeps the core testable without cv/IO deps
+        from app.evidence import (
+            save_event,  # lazy: keeps the core testable without cv/IO deps
+        )
         meta, folder = save_event(frame, dets, camera_id or self.cfg.camera_id)
         meta["folder"] = str(folder)
         return meta

@@ -11,6 +11,7 @@ from app.plate_vote import PlateVoter
 from app.postprocess import containment, iou
 from app.quality import assess, crop_box
 from app.tiling import tile_grid
+from app.tilted_plate import read_tilted, rotated_hits, tilted_border, upright
 
 
 def lane_tiles(shape, cfg):
@@ -122,9 +123,14 @@ class FarLane:
         self.history = {}
         self.best = {}
         self.stats = {}
+        self.frame_no = 0
 
     def detect(self, frame, detector):
         cfg = self.cfg
+        if "roll_deg" in cfg:
+            hits = list(rotated_hits(frame, detector, cfg))
+            self.stats = {"tiles": 1, "raw": len(hits), "candidates": len(hits), "roll_deg": cfg["roll_deg"]}
+            return hits
         tiles = lane_tiles(frame.shape, cfg)
         self.stats = {"tiles": len(tiles), "raw": 0, "candidates": 0}
         hits = []
@@ -150,10 +156,11 @@ class FarLane:
         return kept
 
     def analyse(self, frame, detector, near, tracking, ocr, rules, large_plates):
+        self.frame_no += 1
         hits = [
             p
             for p in self.detect(frame, detector)
-            if not any(same_plate(p.bbox, bbox) for bbox in large_plates)
+            if "roll_deg" in self.cfg or not any(same_plate(p.bbox, bbox) for bbox in large_plates)
         ]
         if tracking:
             hits, dead = self.tracker.update(hits)
@@ -167,7 +174,7 @@ class FarLane:
             overlap = next((p for p in near if p.kind == "plate" and same_plate(d.bbox, p.bbox)), None)
             if overlap and (
                 overlap.extra.get("plate_confirmed")
-                or overlap.bbox[2] - overlap.bbox[0] > self.cfg["max_width"]
+                or ("roll_deg" not in self.cfg and overlap.bbox[2] - overlap.bbox[0] > self.cfg["max_width"])
             ):
                 continue
             tid = d.track_id
@@ -189,6 +196,18 @@ class FarLane:
 
     def read(self, frame, d, tid, tracking, ocr, rules):
         cfg = self.cfg
+        rect = d.extra.get("rotated_rect")
+        if rect and rect[4]:
+            rect = tilted_border(frame, d.bbox) or rect
+            # A stationary, already-confirmed plate needs no fresh vote until the
+            # periodic reread. Compare the actual characters, not box overlap.
+            if tracking and self._reuse_stationary(frame, d, tid, rect):
+                return
+            text, weight, crop = read_tilted(frame, rect, self.quality, ocr, rules, d.extra)
+            if crop is None or (not tracking and not text):
+                return
+            self._vote(d, tid, tracking, text, text, weight, crop)
+            return
         crop = crop_box(frame, d.bbox, self.pp["ocr_pad"])
         ok, weight, info = assess(crop, self.quality)
         d.extra["quality"] = info
@@ -232,6 +251,28 @@ class FarLane:
                 match = better
                 weight *= 0.65
                 d.extra["enhanced"] = True
+        text = match.text if match else None
+        score = weight * (match.score if match else 1)
+        self._vote(d, tid, tracking, text, native, score, crop)
+
+    def _reuse_stationary(self, frame, d, tid, rect):
+        previous = self.best.get(d.track_id)
+        if previous is None or self.frame_no % self.pp["voting"]["reread_every"] == 0:
+            return False
+        voter, _ = self.history[tid]
+        if not voter.stable:
+            return False
+        current = upright(frame, rect, pad=(0, 0))
+        if previous.shape != current.shape or cv2.absdiff(current, previous).mean() > 2:
+            return False
+        result = voter.result()
+        d.extra.update(plate_status="confirmed", plate_confirmed=True, plate_text=result.text,
+                       plate_reads=result.reads, plate_conf=round(result.share, 3), far_id=d.track_id,
+                       roll_deg=round(rect[4], 1), reused=True, fresh_read=False)
+        return True
+
+    def _vote(self, d, tid, tracking, text, native, score, crop):
+        cfg = self.cfg
         window = self.pp["voting"]["window"]
         if not tracking or tid not in self.history:
             voter = PlateVoter(
@@ -246,8 +287,6 @@ class FarLane:
         else:
             voter, originals = self.history[tid]
         # One vote per real frame. Enhanced-only strings cannot be confirmed.
-        text = match.text if match else None
-        score = weight * (match.score if match else 1)
         voter.add(text, score)
         originals.append((native, score, crop.copy()))
         result = voter.result()
@@ -258,9 +297,11 @@ class FarLane:
             plate_conf=round(result.share, 3),
             plate_candidate=result.text,
         )
+        if tracking:
+            self.best.pop(d.track_id, None)
         if result.confirmed and len(evidence) >= (2 if tracking else 1):
             d.extra["far_id"] = d.track_id if tracking else str(d.bbox)
             self.best[d.extra["far_id"]] = max(evidence, key=lambda pair: pair[0])[1]
-            d.extra.update(plate_status="confirmed", plate_confirmed=True, plate_text=result.text)
+            d.extra.update(plate_status="confirmed", plate_confirmed=True, plate_text=result.text, fresh_read=text == result.text)
             d.is_new = not voter.announced
             voter.announced = True

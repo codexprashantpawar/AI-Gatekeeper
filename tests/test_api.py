@@ -362,3 +362,17 @@ def test_lane_admin_only_and_readback(c, monkeypatch, tmp_path):
     assert c.put("/live/zone", json={"enabled": 1}, headers=admin).status_code == 422
     assert c.put("/live/zone", json=value, headers=admin).json() == value
     assert c.get("/live/api/state").json()["zone"] == value
+
+
+def test_live_storage_keeps_different_confirmed_numbers(c, monkeypatch, tmp_path):
+    from api import events
+    from api.models import VehDet
+
+    monkeypatch.setattr(events, "_cache", {})
+    monkeypatch.setattr(events.cfg, "media_dir", str(tmp_path))
+    monkeypatch.setattr(events.le, "get_img", lambda key: None)
+    with Session() as db:
+        cam = db.get(Camera, 1)
+        for i, text in enumerate(["GJ05AB1234", "GJ05AB1234", "GJ05AB1235", ""]):
+            events._store(db, cam, {"id": i, "kind": "plate", "text": text, "conf": "95%"})
+        assert sorted(row.plate for row in db.query(VehDet)) == ["GJ05AB1234", "GJ05AB1235"]

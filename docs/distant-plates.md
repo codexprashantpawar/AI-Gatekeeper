@@ -1,5 +1,17 @@
 # Distant plates
 
+## Live camera setup and plate visibility
+
+Use the Python environment and working directory of the API service. The standalone viewer and API share the lane file when their `CAMERA_ID` and `OUTPUT_DIR` match. The standalone viewer keeps a local event list. Persistent database storage runs in the FastAPI service.
+
+1. Run `python -m scripts.configure_lane` to check the current camera ID, saved settings and path.
+2. Set the tilt from the **current main stream**. For a plate sloping down towards the right at 45°, run `python -m scripts.configure_lane --roll 45`. For a level camera run `python -m scripts.configure_lane --roll 0`. A plate sloping down to the left needs a negative value. Use one setting per fixed camera position. The command saves one direct scan of the whole frame by default. To give small plates more pixels, restrict the scan to the entrance. For example, `python -m scripts.configure_lane --roll 30 --roi 0.15 0.1 0.9 0.75` uses left, top, right, bottom fractions. Include the whole approach path. The regular vehicle crop pass still runs.
+3. Restart the API once, with one live worker per camera. Check `/live/api/state` for the intended zone, `diagnostics.ocr_available`, source resolution, per-stage timings and `preview_fps`. Check the actual preview at `/live/frame.jpg`. The alternative viewer supports **Plate tilt** and **Save lane**. Saved settings override environment defaults. To turn off direct search use `python -m scripts.configure_lane --disable` and restart.
+4. On a slow CPU, use the local YOLO model described below if available, set `OCR_DEVICE=cpu` and check object detection timing. Live single-pass mode skips four extra object tiles when a roll has been configured, when `LIVE_FAST=1`, or after slow object detection exceeds 800 ms beyond startup. This can miss small objects outside the lane. Uploaded clips keep their configured tiling. The camera preview is scaled to at most 960 pixels wide. OCR and saved evidence still use the original frame.
+5. After a confirmation, green text follows the matching plate on each preview frame. The API field `active_plates` lists the currently visible matches. The existing `plate` field and crop show the last confirmed read, including after departure. A detector miss alone does not clear the label. If the plate is covered, the car leaves, or the camera disconnects, the overlay can disappear. Visual matches create no extra OCR votes or database records. The database uses exact normalized numbers for the existing per-camera cooldown. Check that the intended camera is the active database camera when testing the single-camera bridge.
+
+For acceptance, measure the distance at the gate. Use different cars at rest and moving. Check each label against the actual vehicle and the stored image. Test a departure and replacement in the same position. Compare camera time to dashboard time separately from AI inference time. A reconnect message indicates a stream interruption, so check camera and network logs as well. A resized screenshot replay cannot measure physical range or network lag.
+
 ## Run the offline demo
 
 On this Mac, launch `scripts/demo_distance.command` from the repository. It uses the local virtual environment, public test weights and a scaled clip. It opens the dashboard on localhost port 18768 with an isolated demo camera ID and a preselected lane. It skips face inference and replays the clip once, processing every frame. Stop it with Ctrl+C. The demo uses `output/distance-demo` and leaves the gate profile alone.

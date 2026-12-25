@@ -32,6 +32,8 @@ class Settings:
     # new
     profile_path: Path = Path(os.getenv("PROFILE_PATH", str(DEFAULT_PROFILE)))
     tracking_enabled: bool = _flag("TRACKING", "1")
+    plate_roll_deg: float = float(os.getenv("PLATE_ROLL_DEG", "0"))
+    live_fast: bool = _flag("LIVE_FAST", "0")
     hf_fp16: bool = _flag("HF_FP16", "0")        # try on GPU; keep 0 until you have compared outputs
     log_timings: bool = _flag("LOG_TIMINGS", "1")
 
